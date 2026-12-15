@@ -74,7 +74,7 @@ bool trial_begin(char axis,int32_t amount)
     uint32_t now=millis();
     if (active || !primed || now-beat>=300U || motion_busy() || nav_busy() ||
         !speed_ctrl_is_enabled() || !g_motion_using_imu || !imu_ok() ||
-        abs(imu_rate_d10())>20 || !amount) return false;
+        imu_data()->quiet_ms<260 || abs(imu_rate_d10())>20 || !amount) return false;
     int32_t cap=axis=='T'?180:2000;
     if ((axis!='T' && axis!='X' && axis!='Y') || amount>cap || amount<-cap) return false;
     primed=false;
@@ -129,5 +129,5 @@ void trial_tick(void)
     for (unsigned i=0;i<4;i++) {
         if (abs(encoder_get_rpm(i))>2) { settled=0; return; }
     }
-    if (++settled>=4) trial_stop(abs(target-along)<=(op=='T'?10:TRIAL_TRANSLATE_DONE_MM)?"DONE":"MISS");
+    if (++settled>=4 && imu_data()->quiet_ms>=260) trial_stop(abs(target-along)<=(op=='T'?10:TRIAL_TRANSLATE_DONE_MM)?"DONE":"MISS");
 }

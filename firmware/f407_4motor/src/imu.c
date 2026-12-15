@@ -6,12 +6,13 @@
  * 陀螺量程 ±500°/s -> 65.5 LSB/(°/s)
  *
  * 用软件模拟 I2C：STM32F4 的硬件 I2C 外设对总线状态很敏感，
- * 本工程速率要求极低（每 50ms 读 6 字节），模拟方式更可靠。
+ * 主循环以约 100 Hz 整帧读取加速度和陀螺仪。
  */
 #include <stddef.h>
 #include "imu.h"
 #include "clock.h"
-#include "config.h"
+#include <math.h>
+#include <string.h>
 #include "imu_mount.h"
 
 /* ---------------- RCC / GPIO ---------------- */
@@ -41,13 +42,11 @@
 #define REG_WHO_AM_I        0x75U
 
 #define MPU_ADDR            0x68U
-#define GYRO_DIV            655       /* dθ(0.01°) = raw * dt_ms / 655 */
-/* ---------------- 内部状态 ---------------- */
-static bool     s_ok        = false;
-static int32_t  s_yaw_cd    = 0;
-static int32_t  s_yaw_remainder;
-static int32_t  s_rate_d10  = 0;
-static bool s_calibrated;
+static inertial_t state;
+static uint32_t last_sample;
+static mounting_t mount;
+static float level[3];
+static bool have_level, have_mount, s_ok;
 static int      s_i2c_err   = 0;
 static int      s_who       = -1;
 
@@ -231,10 +230,8 @@ int imu_i2c_scan(uint8_t *found, int max_n)
 bool imu_init(void)
 {
     s_ok = false;
-    s_calibrated = false;
+    state.ready = false;
     imu_zero_yaw();
-    s_yaw_cd = 0;
-    s_rate_d10 = 0;
     s_who = -1;
 
     bb_init();
@@ -246,7 +243,7 @@ bool imu_init(void)
         imu_i2c_recover();
         who = imu_whoami();
     }
-    if (who < 0) {
+    if (who != 0x68 && who != 0x70) {
         return false;
     }
 
@@ -270,8 +267,6 @@ bool imu_init(void)
     }
 
     s_ok = true;
-    cfg_t *cfg = config_get();
-    s_calibrated = cfg->up_q14[0] || cfg->up_q14[1] || cfg->up_q14[2];
     return true;
 }
 
@@ -280,66 +275,77 @@ static int16_t be16(const uint8_t *b)
     return (int16_t)(((uint16_t)b[0] << 8) | b[1]);
 }
 
-bool imu_calibrate(int z_sign)
+bool imu_sample(int16_t axes[6])
 {
-    cfg_t *cfg = config_get();
-    /* A failed remount calibration must not be saved as a valid old mounting. */
-    for (int k=0; k<3; k++) cfg->up_q14[k] = cfg->gyro_bias[k] = 0;
-    s_calibrated = false;
-    if (!s_ok && !imu_init()) return false;
-    if (z_sign) {
-        /* Verify identity and gyro range even after a sensor-only power cycle. */
-        int who = imu_whoami();
-        uint8_t gyro_cfg;
-        if ((who != 0x68 && who != 0x70) ||
-            !mpu_read_regs(REG_GYRO_CONFIG, &gyro_cfg, 1U) || gyro_cfg != 0x08U)
-            return false;
+    uint8_t buf[14];
+    if (!s_ok || !mpu_read_regs(REG_ACCEL_XOUT_H,buf,sizeof buf)) return false;
+    for(int k=0;k<3;k++) {
+        axes[k]=be16(buf+2*k);
+        axes[k+3]=be16(buf+8+2*k);
     }
+    return true;
+}
 
-    imu_samples_t samples = {0};
-    for (int n=0; n<IMU_CAL_SAMPLES; n++) {
-        uint8_t buf[14];
-        int16_t axes[6];
-        if (!mpu_read_regs(REG_ACCEL_XOUT_H, buf, sizeof(buf))) return false;
-        for (int k=0; k<3; k++) {
-            axes[k] = be16(buf+2*k);
-            axes[k+3] = be16(buf+8+2*k);
-        }
-        imu_samples_add(&samples, axes);
+void imu_set_mount(const mounting_t *m) {
+    have_mount=m!=NULL;
+    if(m) mount=*m;
+    have_level=false;
+    state.ready=false;
+}
+const mounting_t *imu_mount(void) { return have_mount ? &mount : NULL; }
+const inertial_t *imu_data(void) { return &state; }
+
+bool imu_setup(unsigned stage)
+{
+    state.ready=false;
+    if(stage==0) have_mount=have_level=false;
+    if(stage>2 || (stage==1&&!have_level) || (stage==2&&!have_mount)) return false;
+    if(!imu_init()) return false;
+    imu_samples_t samples={0};
+    for(int n=0;n<IMU_CAL_SAMPLES;n++) {
+        int16_t v[6];
+        if(!imu_sample(v)) return false;
+        imu_samples_add(&samples,v);
         delay_ms(5);
     }
-    if (z_sign) {
-        if (!imu_mount_fit_z(&samples, z_sign, cfg->up_q14, cfg->gyro_bias)) return false;
-    } else if (!imu_mount_fit(&samples, cfg->up_q14, cfg->gyro_bias)) return false;
-    imu_zero_yaw();
-    s_rate_d10 = 0;
-    s_calibrated = true;
-    return true;
+    int32_t up[3],bias[3];
+    if(!imu_mount_fit(&samples,up,bias)) return false;
+    float mean[3], gyro[3];
+    for(int i=0;i<3;i++) {
+        if(samples.low[i]==samples.high[i] || samples.low[i+3]==samples.high[i+3]) return false;
+        mean[i]=samples.sum[i]/(float)samples.count;
+        gyro[i]=samples.sum[i+3]/(float)samples.count;
+    }
+    if(stage==0) {
+        memcpy(level,mean,sizeof level);
+        have_level=true;
+        return true;
+    }
+    if(stage==1) {
+        have_mount=inertial_mount(&mount,level,mean);
+        if(have_mount) have_level=false;
+        return have_mount;
+    }
+    last_sample=millis();
+    return inertial_level(&state,&mount,mean,gyro);
 }
 
-bool imu_update(uint32_t dt_ms, int32_t *delta_cd)
-{
-    *delta_cd = 0;
-    if (!s_ok || !s_calibrated || dt_ms > 150) return false;
-    uint8_t buf[6];
-    if (!mpu_read_regs(0x43U, buf, sizeof(buf))) return false;
-    cfg_t *cfg = config_get();
-    int16_t raw[3] = {be16(buf), be16(buf+2), be16(buf+4)};
-    int32_t corr = imu_mount_yaw(raw, cfg->up_q14, cfg->gyro_bias);
-    s_rate_d10 = (corr * 100) / 655;
-    int64_t integral = (int64_t)corr * dt_ms + s_yaw_remainder;
-    *delta_cd = (int32_t)(integral / GYRO_DIV);
-    s_yaw_remainder = (int32_t)(integral % GYRO_DIV);
-    s_yaw_cd += *delta_cd;
-    return true;
+void imu_poll(bool neutral) {
+    if(!state.ready) return;
+    uint32_t now=millis(), dt=now-last_sample;
+    if(dt<10) return;
+    int16_t v[6];
+    last_sample=now;
+    if(!imu_sample(v) || !inertial_step(&state,v,dt,neutral)) state.ready=false;
 }
 
-int32_t imu_yaw_cd(void)   { return s_yaw_cd; }
-int32_t imu_yaw_d10(void)  { return s_yaw_cd / 10; }
-int32_t imu_rate_d10(void) { return s_rate_d10; }
-bool    imu_ok(void)       { return s_ok && s_calibrated; }
-
-void imu_zero_yaw(void) { s_yaw_cd = 0; s_yaw_remainder = 0; }
+int32_t imu_yaw_cd(void) { return (int32_t)lroundf(state.yaw*100); }
+int32_t imu_yaw_d10(void) { return imu_yaw_cd()/10; }
+int32_t imu_rate_d10(void) { return (int32_t)lroundf(state.rate*10); }
+bool imu_ok(void) { return s_ok && state.ready && millis()-last_sample<=35; }
+void imu_zero_yaw(void) { state.yaw=0; }
+void imu_reset_pose(void) { inertial_zero(&state); }
+void imu_begin_leg(void) { inertial_begin(&state); }
 
 bool imu_read_accel(int16_t *ax, int16_t *ay, int16_t *az)
 {

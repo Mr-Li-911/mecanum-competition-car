@@ -31,7 +31,7 @@
 #include "motion.h"
 #include "nav.h"
 #include "imu.h"
-#include "imu_mount.h"
+#include "teach.h"
 #include "config.h"
 #include "stepper.h"
 #include "servo.h"
@@ -119,14 +119,13 @@ void console_print_help(void)
     echo("  k230 [TRA1|TRA2|TRA3|YOLO|STOP]  查看或测试视觉接口\r\n");
     echo("  qr [scan|plan]  查看任务码、通知 ESP32 扫码、预览取放顺序\r\n");
     echo("  prof [G_RPM path_RPM accel decel Kp100]   RPM, RPM/s, 1/s x100\r\n");
-    echo("  imucal / imu     重力标定 / 查看安装轴和零偏\r\n");
-    echo("  imucal z- | z+   仅平装，芯片朝下用 z-，朝上用 z+，水平静置\r\n");
+    echo("  imu / ~0 / ~1 / ~2   原始值 / 水平 / 车头垫高 / 放平复测\r\n");
     echo("  step [info | limit mA | move pulses rpm | stop | reset]   X42S\r\n");
     echo("  F / R / B / L    前进/右/后/左（按键坐标，已旋转90°）\r\n");
     echo("  G <f|b|l|r> <mm> 定距移动（车体系）\r\n");
     echo("      G l=前进(+x)  G r=后退(-x)  G b=左移(+y)  G f=右移(-y)\r\n");
     echo("  T <deg>          定角度转向 例: T 90 / T -90\r\n");
-    echo("  cal [kx ky kw]   查看/设置标定系数\r\n");
+    echo("  cal [kx ky kw]   查看/设置速度规划换算系数\r\n");
     echo("  goto <x> <y> [d] 走到绝对坐标（mm / 度）\r\n");
     echo("  pose / zero      查看位姿 / 设当前位置为原点\r\n");
     echo("  pt <x> <y> [d]   路径加点（最多16）\r\n");
@@ -305,8 +304,8 @@ static void cmd_cal(char *args)
         int32_t mx = 0, my = 0, md = 0;
         motion_get_odom(&mx, &my, &md);
         log_printf("[标定] KX=%ld KY=%ld KW=%ld（x1000）\r\n", (long)kx, (long)ky, (long)kw);
-        log_printf("[里程] 累计 x=%ldmm y=%ldmm 角度=%ld度 转向计数=%ld\r\n",
-                   (long)mx, (long)my, (long)md, (long)g_body_w);
+        log_printf("[里程] 累计 x=%ldmm y=%ldmm 角度=%ld度 IMU=%ld\r\n",
+                   (long)mx, (long)my, (long)md, (long)imu_ok());
         return;
     }
     long kx = 0, ky = 0, kw = 0;
@@ -434,7 +433,7 @@ static void cmd_motion_state(void)
                (long)g_motion_kind, (long)g_motion_target, (long)g_motion_done);
     if (g_motion_kind == MOTION_TURN) {
         log_printf("[MOTION] 转角单位=0.1度 角源=%s 输出=%ldRPM 超时=%d\r\n",
-                   g_motion_using_imu ? "IMU" : "ENC", (long)g_motion_spd, g_motion_turn_timeout);
+                   g_motion_using_imu ? "IMU" : "INVALID", (long)g_motion_spd, g_motion_turn_timeout);
     } else {
         log_printf("[MOTION] 剩余=%ldmm  速度沿目标=%ldmm/s  输出=%ldRPM  停滞=%d\r\n",
                    (long)g_motion_remain_mm, (long)g_motion_valong, (long)g_motion_spd,
@@ -485,63 +484,12 @@ static void cmd_imuinit(void)
 
 static void cmd_imu(void)
 {
-    cfg_t *cfg = config_get();
-    log_printf("[IMU] ready=%u up_q14=%ld,%ld,%ld bias=%ld,%ld,%ld raw\r\n",
-        (unsigned)imu_ok(), (long)cfg->up_q14[0], (long)cfg->up_q14[1], (long)cfg->up_q14[2],
-        (long)cfg->gyro_bias[0], (long)cfg->gyro_bias[1], (long)cfg->gyro_bias[2]);
-    if (!imu_ok()) {
-        echo("[IMU] 请检查接线并水平静置后发送 imucal；当前角源为编码器。\r\n");
-        return;
-    }
-    int16_t ax = 0, ay = 0, az = 0;
-    (void)imu_read_accel(&ax, &ay, &az);
-    int32_t yaw10 = imu_yaw_d10();
-    int32_t rate10 = imu_rate_d10();
-    int16_t temp = imu_temperature_c100();
-
-    log_printf("[IMU] 航向=%s%ld.%ld 度  角速度=%s%ld.%ld 度/秒  yaw_cd=%ld src=%s\r\n",
-               yaw10 < 0 ? "-" : "", labs(yaw10 / 10), labs(yaw10 % 10),
-               rate10 < 0 ? "-" : "", labs(rate10 / 10), labs(rate10 % 10),
-               (long)imu_yaw_cd(), g_motion_using_imu ? "IMU" : "ENC");
-    log_printf("[IMU] 加速度 ax=%d ay=%d az=%d   温度=%d.%02d C\r\n",
-               ax, ay, az, temp / 100, (temp < 0 ? -temp : temp) % 100);
-    {
-        int32_t px = 0, py = 0, pd = 0;
-        motion_get_pose(&px, &py, &pd);
-        log_printf("[IMU] 融合航向=%s%ld.%ld 度（位姿用的是这个）\r\n",
-                   pd < 0 ? "-" : "", labs(pd / 10), labs(pd % 10));
-    }
-}
-
-static void cmd_imucal(char *args)
-{
-    const char *axis = next_token(&args);
-    int sign = 0;
-    if (axis) {
-        if (strcmp(axis, "z-") == 0) sign = -1;
-        if (strcmp(axis, "z+") == 0) sign = 1;
-        if (!sign || next_token(&args)) {
-            echo("[错误] 用法 imucal 或 imucal z- 或 imucal z+，原标定未改。\r\n");
-            return;
-        }
-    }
-    if (!imu_calibrate(sign)) {
-        if (sign)
-            log_printf("[IMU] 标定失败 reason=%d (1未静止 2陀螺冻结 3零偏超限) "
-                       "Z轴 bias=%ld range=%ld。当前使用编码器。\r\n",
-                       imu_mount_last_reject, imu_mount_last_bias, imu_mount_last_range);
-        else
-            echo("[IMU] 重力标定失败，检查通信、振动、重力合量和零偏。当前使用编码器。\r\n");
-        return;
-    }
-    motion_resync_imu();
-    if (sign)
-        log_printf("[IMU] 已标定 %s 零偏，仅用 Z 轴。手动核对左转 +90 度后再 save。\r\n", axis);
-    else
-        echo("[IMU] 已标定三轴零偏和安装方向，手动核对后再 save。\r\n");
-    /* A fresh motion cycle is needed before reporting the live angle source. */
-    if (!sign) cmd_imu();
-    else echo("[IMU] 发送 imu 查看零偏及当前角源。\r\n");
+    int16_t a[6];
+    if(!imu_sample(a)) { echo("[IMU] read failed\r\n"); return; }
+    const inertial_t *v=imu_data();
+    log_printf("[IMU] id=%d ready=%u ax=%d ay=%d az=%d gx=%d gy=%d gz=%d yaw_cd=%ld up1000=%d,%d,%d\r\n",
+        imu_whoami(),(unsigned)imu_ok(),a[0],a[1],a[2],a[3],a[4],a[5],(long)imu_yaw_cd(),
+        (int)(v->up[0]*1000),(int)(v->up[1]*1000),(int)(v->up[2]*1000));
 }
 
 static void cmd_pose(void)
@@ -846,6 +794,16 @@ static void execute(char *line)
         return;
     }
 
+    if (*p=='~') {
+        if(!strcmp(p,"~X")) { trial_stop("STOP"); nav_stop(); motion_stop(); }
+        else if(trial_active()) return;
+        teach_command(p);
+        return;
+    }
+    if (teach_active() && strcmp(p,"S") && strcmp(p,"s")) {
+        if(*p!='@') teach_stop("CONFLICT");
+        return;
+    }
     if (match_word(p,"trial")) {
         char *args=p+5;
         const char *op=next_token(&args);
@@ -861,6 +819,12 @@ static void execute(char *line)
         if (match_word(p,"pstop")) trial_stop("STOP");
         else echo("[TRIAL] busy, S to stop\r\n");
         return;
+    }
+    /* An unexpected console line cannot replace the current position reference. */
+    if ((motion_busy() || nav_busy()) && !match_word(p,"S") && !match_word(p,"s") &&
+        !match_word(p,"ms") && !match_word(p,"pose") && !match_word(p,"imu") &&
+        !match_word(p,"pstop") && !match_word(p,"step") && *p!='@') {
+        echo("[busy] S to stop\r\n"); return;
     }
     if (match_word(p,"J") || match_word(p,"j")) { cmd_servo(p+1); return; }
     if (*p=='@') { competition_receive(p); return; }
@@ -893,8 +857,11 @@ static void execute(char *line)
          match_word(p,"restore")) && !stationary()) {
         echo("[错误] 请先停车并等四轮停稳。\r\n"); return;
     }
-    if (!speed_ctrl_is_enabled() && (match_word(p,"G") || match_word(p,"T") ||
-        match_word(p,"prun") || match_word(p,"goto"))) speed_ctrl_enable(true);
+    if (match_word(p,"G") || match_word(p,"T") || match_word(p,"prun") || match_word(p,"goto")) {
+        if(!imu_ok()) { echo("[IMU] pose unavailable\r\n"); return; }
+        if(!stationary() || imu_data()->quiet_ms<260) { echo("[IMU] wait for rest\r\n"); return; }
+        if (!speed_ctrl_is_enabled()) speed_ctrl_enable(true);
+    }
     /* 标定：cal [kx ky kw] */
     if (p[0] == 'c' && p[1] == 'a' && p[2] == 'l' &&
         (p[3] == '\0' || p[3] == ' ' || p[3] == '\t')) {
@@ -927,8 +894,8 @@ static void execute(char *line)
     if (match_word(p, "ms"))      { cmd_motion_state();       return; }
     if (match_word(p, "i2cscan")) { cmd_i2cscan();           return; }
     if (match_word(p, "imuinit")) { cmd_imuinit();           return; }
-    if (match_word(p, "imucal")) { cmd_imucal(p + 6);        return; }
-    if (match_word(p, "imuzero")){ imu_zero_yaw(); motion_resync_imu(); echo("[IMU] 航向已清零并重新对齐融合\r\n"); return; }
+    if (match_word(p, "imucal")) { echo("[IMU] use ~0 ~1 ~2\r\n");        return; }
+    if (match_word(p, "imuzero")){ imu_zero_yaw(); motion_resync_imu(); echo("[IMU] 航向已清零\r\n"); return; }
     if (match_word(p, "imu"))    { cmd_imu();                return; }
     if (match_word(p, "pose"))   { cmd_pose();               return; }
     if (match_word(p, "zero"))   { nav_zero(); echo("[导航] 当前位置已设为原点 (0,0,0)\r\n"); return; }
@@ -936,7 +903,7 @@ static void execute(char *line)
     if (match_word(p, "pclear")) { nav_clear_path(); echo("[路径] 已清空\r\n"); return; }
     if (match_word(p, "plist"))  { cmd_path_list();          return; }
     if (match_word(p, "prun"))   { cmd_path_run();           return; }
-    if (match_word(p, "pstop"))  { nav_stop(); echo("[导航] 已停止\r\n"); return; }
+    if (match_word(p, "pstop"))  { nav_stop(); motion_stop(); echo("[导航] 已停止\r\n"); return; }
 
     /* 距离 / 角度运动：G / T */
     if ((p[0] == 'G' || p[0] == 'T') && (p[1] == ' ' || p[1] == '\t')) {
@@ -972,6 +939,7 @@ static void execute(char *line)
     case 'Q': chassis_turn_left(s_speed);    log_printf("[底盘] 左转 %d\r\n", (int)s_speed); return;
     case 'E': chassis_turn_right(s_speed);   log_printf("[底盘] 右转 %d\r\n", (int)s_speed); return;
     case 'S': case 's':
+        teach_stop("STOP");
         trial_stop("STOP");
         stepper_stop(); nav_stop(); motion_stop();
         competition_cancel();
@@ -1058,6 +1026,7 @@ void console_poll(void)
         if (b == '\r' || b == '\n') {
             echo("\r\n");
             if (s_overflow) {
+                if(teach_active()) teach_stop("UART");
                 if (s_line_len==1 && (s_line[0]=='S' || s_line[0]=='s')) {
                     s_line[1]=0;
                     execute(s_line);
@@ -1080,7 +1049,7 @@ void console_poll(void)
             if (s_line_len < (CONSOLE_LINE_MAX - 1U)) {
                 s_line[s_line_len++] = (char)b;
                 char tmp[2] = { (char)b, '\0' };
-                echo(tmp);
+                if(s_line[0]!='~') echo(tmp);
             } else s_overflow = true;
         }
     }

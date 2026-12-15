@@ -1,32 +1,19 @@
-/**
- * nav.c -- 绝对坐标导航 + 到位微调补偿
- *
- * 定位流程（带补偿）：
- *   阶段0 粗定位：正常速度朝目标走，直到剩余距离 < COARSE_TOL_MM
- *   阶段1 停稳  ：停车，等 SETTLE_MS 让机械结构/齿轮间隙稳定下来
- *   阶段2 精定位：低速（FINE_SPEED_RPM）趋近，直到 < FINE_TOL_MM
- *   阶段3 完成  ：若还超差且未超轮次，回到阶段1 再补偿一次
- *
- * 转向也走同样的"粗转 -> 停稳 -> 精转 -> 确认"流程。
- *
- * 这套补偿能显著消除：
- *   - 刹车过冲
- *   - 齿轮间隙（backlash）
- *   - 停车后的弹性回位
- */
+/* Approach each waypoint from one side. Never reverse after crossing it. */
 #include <stddef.h>
 
 #include "board_config.h"
 #include "nav.h"
 #include "motion.h"
 #include "profile.h"
+#include "imu.h"
 #include "chassis.h"
+static int turn_sign;
+static bool brake_latched;
 
 /* ---------------- 参数 ---------------- */
 #define POS_COARSE_MM     25        /* 粗定位到位阈值 */
 #define POS_FINE_MM        3        /* 精定位目标阈值 */
-#define SETTLE_MS         200UL     /* 停稳等待 */
-#define FINE_ROUNDS        4        /* 最多补偿轮次 */
+#define SETTLE_MS         350UL     /* 停稳等待 */
 
 #define FINE_SPEED_RPM    20
 #define SPD_MIN_RPM        8
@@ -34,7 +21,7 @@
 #define ANG_COARSE_D10    40        /* 4.0° */
 #define ANG_FINE_D10      10        /* 1.0° */
 #define TURN_MAX_RPM      70
-#define TURN_MIN_RPM      15
+#define TURN_MIN_RPM       3
 #define FINE_TURN_RPM     14
 
 #define WP_TIMEOUT_MS     40000UL
@@ -69,9 +56,9 @@ static int32_t s_line_x, s_line_y;      /* 世界系线段单位向量 ×1000 */
 static bool s_use_heading;
 static bool s_turning;
 
-static float s_profile_rpm, s_side_rpm;
+static approach_t s_profile;
+static float s_side_rpm;
 static phase_t s_phase = PH_COARSE;
-static uint8_t s_round;
 static uint32_t s_settle_ms;
 
 static int32_t s_err_mm;
@@ -95,7 +82,8 @@ volatile uint32_t g_nav_dwell_ms;
 
 static void stop_profile(void)
 {
-    s_side_rpm = s_profile_rpm = 0;
+    s_side_rpm = 0;
+    s_profile = (approach_t){0};
     chassis_stop();
 }
 
@@ -103,7 +91,7 @@ static void nav_sync(void)
 {
     g_nav_mode = (uint8_t)s_mode;
     g_nav_phase = (uint8_t)s_phase;
-    g_nav_round = s_round;
+    g_nav_round = 0;
     g_nav_path_len = s_path_len;
     g_nav_path_idx = s_path_idx;
     g_nav_target_x_mm = s_target.x_mm;
@@ -168,7 +156,6 @@ void nav_init(void)
     s_use_heading = false;
     s_turning = false;
     s_phase = PH_COARSE;
-    s_round = 0;
     s_settle_ms = 0;
     s_err_mm = 0;
     s_err_deg10 = 0;
@@ -195,7 +182,9 @@ void nav_stop(void)
 /* ---------------- 启动 ---------------- */
 static void begin_target(int32_t x_mm, int32_t y_mm, bool use_heading, int32_t deg10)
 {
-    s_side_rpm = s_profile_rpm = 0;
+    turn_sign=0; brake_latched=false;
+    s_side_rpm = 0;
+    s_profile = (approach_t){0};
     motion_get_pose(&s_start_x, &s_start_y, &s_travel_heading);
     int32_t dx = x_mm - s_start_x, dy = y_mm - s_start_y;
     int32_t length = distance_mm(dx, dy);
@@ -207,7 +196,6 @@ static void begin_target(int32_t x_mm, int32_t y_mm, bool use_heading, int32_t d
     s_use_heading = use_heading;
     s_turning = false;
     s_phase = PH_COARSE;
-    s_round = 0;
     s_settle_ms = 0;
     s_elapsed_ms = 0;
     s_dwell_ms = 0;
@@ -323,9 +311,11 @@ static void drive_to_point(bool fine, uint32_t ms)
     motion_get_body_speed(&bvx, &bvy);
     int32_t cap = profile_config.path_rpm;
     if (fine && cap > FINE_SPEED_RPM) cap = FINE_SPEED_RPM;
-    int32_t spd = profile_step(&s_profile_rpm, dist,
+    int32_t spd = profile_approach(&s_profile,dist,
+        (bvx*bx+bvy*by)/(float)dist,
         motion_translation_scale(1000 * bx / dist, 1000 * by / dist),
-        cap, SPD_MIN_RPM, ms);
+        cap, SPD_MIN_RPM, ms,false);
+    if(!spd) { brake_latched=true; stop_profile(); return; }
 
     int32_t vx = (bx * spd) / dist;
     int32_t vy = (by * spd) / dist;
@@ -355,7 +345,9 @@ static void drive_to_heading(int32_t rpm_cap, uint32_t ms)
         return;
     }
 
-    int32_t w = profile_step(&s_profile_rpm, e, motion_turn_scale(), rpm_cap, TURN_MIN_RPM, ms);
+    int32_t w = turn_sign*profile_approach(&s_profile,turn_sign*e,
+        turn_sign*imu_rate_d10(),motion_turn_scale(),rpm_cap,TURN_MIN_RPM,ms,true);
+    if(!w) { brake_latched=true; stop_profile(); return; }
     chassis_set_velocity(0, 0, (int16_t)w);
 }
 
@@ -396,6 +388,7 @@ static void arrive_at_target(void)
 /* ---------------- 主循环 ---------------- */
 void nav_update(uint32_t ms)
 {
+    if (s_mode != NAV_IDLE && !g_motion_using_imu) nav_stop();
     if (s_mode == NAV_IDLE) {
         nav_sync();
         return;
@@ -423,109 +416,48 @@ void nav_update(uint32_t ms)
     motion_get_pose(&px, &py, &pd);
     int32_t herr = norm_deg10(s_target.deg10 - pd);
 
-    /* ============ 平移阶段 ============ */
-    if (!s_turning) {
-        switch (s_phase) {
-        case PH_COARSE:
-            if (dist > POS_COARSE_MM) {
-                drive_to_point(false, ms);
-            } else {
-                stop_profile();
-                s_phase = PH_SETTLE;
-                s_settle_ms = SETTLE_MS;
+    /* One continuous approach per axis. The first brake is final for
+       that axis. Re-measure at rest and abort an inaccurate waypoint. */
+    if (!brake_latched) {
+        if (!s_turning) {
+            int64_t ahead=(int64_t)(s_target.x_mm-px)*s_line_x+
+                          (int64_t)(s_target.y_mm-py)*s_line_y;
+            if (dist<=POS_FINE_MM || ahead<=0) brake_latched=true;
+            else {
+                if (dist<=POS_COARSE_MM) s_phase=PH_FINE;
+                drive_to_point(s_phase==PH_FINE,ms);
             }
-            break;
-
-        case PH_SETTLE:
+        } else {
+            if (!turn_sign) turn_sign=herr>=0 ? 1 : -1;
+            if (turn_sign*herr<=ANG_FINE_D10) brake_latched=true;
+            else {
+                if (iabs32(herr)<=ANG_COARSE_D10) s_phase=PH_FINE;
+                drive_to_heading(s_phase==PH_FINE?FINE_TURN_RPM:TURN_MAX_RPM,ms);
+            }
+        }
+        if (brake_latched) {
             stop_profile();
-            if (s_settle_ms > 0U) {
-                s_settle_ms = (s_settle_ms <= ms) ? 0U
-                                                              : (s_settle_ms - ms);
-            } else {
-                dist = dist_to_target();
-                if (dist <= POS_FINE_MM || s_round >= FINE_ROUNDS) {
-                    s_phase = PH_DONE;
-                } else {
-                    s_round++;
-                    s_phase = PH_FINE;
-                }
-            }
-            break;
-
-        case PH_FINE:
-            if (dist <= POS_FINE_MM) {
-                stop_profile();
-                s_phase = PH_SETTLE;
-                s_settle_ms = SETTLE_MS;
-            } else {
-                drive_to_point(true, ms);
-            }
-            break;
-
-        case PH_DONE:
-        default:
-            stop_profile();
-            s_err_mm = dist;
-            if (s_use_heading && iabs32(herr) > ANG_FINE_D10) {
-                s_turning = true;
-                s_phase = PH_COARSE;
-                s_round = 0;
-                s_settle_ms = 0;
-            } else {
-                s_err_deg10 = herr;
-                arrive_at_target();
-            }
-            break;
+            s_phase=PH_SETTLE;
+            s_settle_ms=SETTLE_MS;
         }
         nav_sync();
         return;
     }
-
-    /* ============ 转向阶段 ============ */
-    switch (s_phase) {
-    case PH_COARSE:
-        if (iabs32(herr) > ANG_COARSE_D10) {
-            drive_to_heading(TURN_MAX_RPM, ms);
+    stop_profile();
+    s_settle_ms=s_settle_ms>ms ? s_settle_ms-ms : 0;
+    if (!s_settle_ms) {
+        s_err_mm=dist;
+        s_err_deg10=herr;
+        if (dist>6 || (s_turning && iabs32(herr)>ANG_FINE_D10)) {
+            nav_stop();
+        } else if (!s_turning && s_use_heading && iabs32(herr)>ANG_FINE_D10) {
+            brake_latched=false;
+            s_turning=true;
+            s_phase=PH_COARSE;
         } else {
-            stop_profile();
-            s_phase = PH_SETTLE;
-            s_settle_ms = SETTLE_MS;
+            s_phase=PH_DONE;
+            arrive_at_target();
         }
-        break;
-
-    case PH_SETTLE:
-        stop_profile();
-        if (s_settle_ms > 0U) {
-            s_settle_ms = (s_settle_ms <= ms) ? 0U
-                                                          : (s_settle_ms - ms);
-        } else {
-            herr = norm_deg10(s_target.deg10 - pd);
-            if (iabs32(herr) <= ANG_FINE_D10 || s_round >= FINE_ROUNDS) {
-                s_phase = PH_DONE;
-            } else {
-                s_round++;
-                s_phase = PH_FINE;
-            }
-        }
-        break;
-
-    case PH_FINE:
-        if (iabs32(herr) <= ANG_FINE_D10) {
-            stop_profile();
-            s_phase = PH_SETTLE;
-            s_settle_ms = SETTLE_MS;
-        } else {
-            drive_to_heading(FINE_TURN_RPM, ms);
-        }
-        break;
-
-    case PH_DONE:
-    default:
-        stop_profile();
-        s_err_deg10 = norm_deg10(s_target.deg10 - pd);
-        arrive_at_target();
-        break;
     }
-
     nav_sync();
 }

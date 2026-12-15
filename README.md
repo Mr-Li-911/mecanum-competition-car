@@ -3,7 +3,9 @@
 [![离线检查](https://github.com/xingxue-ux/mecanum-competition-car/actions/workflows/checks.yml/badge.svg)](https://github.com/xingxue-ux/mecanum-competition-car/actions/workflows/checks.yml)
 [![License](https://img.shields.io/badge/license-GPL--3.0--only-blue)](LICENSE)
 
-四轮麦克纳姆底盘的 STM32F407 固件、ESP32-S3 蓝牙扫码程序和上位机调试工具。当前实车主控为 `v1.3.3-field`，新增 J1 云台本地 50 Hz S 曲线斜坡并完成上下行实车验证。X42S 正向脉冲已由现场目视确认下降，但第二次 5 mm 试验出现 `RS485_OR_ACK` 未闭环，机械零位、真实行程和带载能力仍待实测。底盘低速 `trial` 未正常到点，实测位移大于里程计且存在横偏，正在排查机械负载与标定；自动取放、码垛与整场连续运行仍在开发。
+**本分支为 v1.4.0-survey 离线候选版，尚未烧录。** [侧装 IMU 标定、Android 麦轮测线与停车验证](docs/imu-survey.md) · [Android 源码](android/RoutePad) · [测线汇总工具](tools/route_report.py)。本版只用 IMU 估算位姿，编码器用于轮速和停稳检查。新 IMU 需在每次上电后标定。手机记录不回放。
+
+四轮麦克纳姆底盘的 STM32F407 固件、ESP32-S3 蓝牙扫码程序和上位机调试工具。上一轮实车基线为 `v1.3.3-field`，新增 J1 云台本地 50 Hz S 曲线斜坡并完成上下行实车验证。X42S 正向脉冲已由现场目视确认下降，但第二次 5 mm 试验出现 `RS485_OR_ACK` 未闭环，机械零位、真实行程和带载能力仍待实测。底盘低速 `trial` 未正常到点，实测位移大于里程计且存在横偏，正在排查机械负载与标定；自动取放、码垛与整场连续运行仍在开发。
 
 **接手调试请先读 [交接文档](docs/handover.md)、[12 月 15 日全天调试日志](docs/2026-12-15-debug-log.md) 和 [X42S 丝杆联调日志](docs/2026-12-15-x42s.md)。** 升降通信异常和机械标定仍未闭环，整场自动取放尚未验收。
 
@@ -26,6 +28,7 @@
 ```bash
 git clone https://github.com/xingxue-ux/mecanum-competition-car.git
 cd mecanum-competition-car
+git switch feat/imu-route-teach
 python -m pip install -r requirements.txt
 python -B tools/test_all.py
 ```

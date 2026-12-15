@@ -15,9 +15,9 @@
 #include "nav.h"
 #include "profile.h"
 
-static int32_t wheels[4];
+static inertial_t mock;
 static bool gyro_connected;
-static int32_t gyro_step_cd, gyro_total_cd;
+static int32_t gyro_total_cd;
 static int16_t vx, vy, wz;
 static uint32_t now;
 static char report[180];
@@ -34,16 +34,9 @@ void log_printf(const char *fmt, ...)
     va_end(args);
 }
 
-int32_t encoder_get_count(uint8_t i) { return wheels[i]; }
-void imu_zero_yaw(void) { gyro_total_cd = 0; }
-int32_t imu_yaw_cd(void) { return gyro_total_cd; }
-bool imu_update(uint32_t dt, int32_t *delta)
-{
-    assert(dt == 50);
-    *delta = gyro_connected ? gyro_step_cd : 0;
-    gyro_total_cd += *delta;
-    return gyro_connected;
-}
+const inertial_t *imu_data(void) {return &mock;}
+void imu_reset_pose(void) { memset(&mock,0,sizeof mock); gyro_total_cd=0; }
+int32_t imu_yaw_cd(void) {return gyro_total_cd;}
 void chassis_set_velocity(int16_t x, int16_t y, int16_t w) { vx = x; vy = y; wz = w; }
 void chassis_stop(void) { chassis_set_velocity(0, 0, 0); }
 
@@ -54,15 +47,21 @@ static void reset(void)
     nav_init();
     motion_set_cal(50, 100, 25);
     gyro_connected = true;
+    mock.quiet_ms=500;
 }
 
 static void tick(int x, int y, int w, int yaw_cd)
 {
-    wheels[0] += -x + y + w;
-    wheels[1] +=  x + y + w;
-    wheels[2] +=  x - y + w;
-    wheels[3] += -x - y + w;
-    gyro_step_cd = yaw_cd;
+    (void)w; /* encoder motion deliberately has no input to the position estimator */
+    if(gyro_connected) {
+        gyro_total_cd+=yaw_cd;
+        float c=motion_cos_d10(gyro_total_cd/10)*.001f;
+        float s=motion_sin_d10(gyro_total_cd/10)*.001f;
+        mock.vx=x*.2f*c-y*.4f*s;
+        mock.vy=x*.2f*s+y*.4f*c;
+        mock.x+=mock.vx; mock.y+=mock.vy;
+        mock.vx*=20; mock.vy*=20;
+    }
     motion_update(50);
     now+=50;
     trial_tick();
@@ -104,16 +103,14 @@ static void dropout_and_overshoot(void)
     assert(g_motion_done == 300);
     gyro_connected = false;
     tick(0, 0, 200, 0);      /* encoder +20° */
-    assert(!g_motion_using_imu && g_motion_done == 500);
-    gyro_connected = true;
-    tick(0, 0, 700, 4200);   /* gyro +42°, crosses 90° */
-    assert(g_motion_using_imu && g_motion_done == 920 && wz == 0);
+    assert(!g_motion_using_imu && !motion_busy() && !wz && g_motion_done==300);
+    gyro_connected=true;
+    tick(0,0,700,4200);
+    assert(!motion_busy() && !wz);
+    motion_turn(90);
+    tick(0,0,0,9200);
     settle();
-    assert(motion_busy() && wz < 0);
-    tick(0, 0, 0, -200);
-    settle();
-    assert(!motion_busy() && !g_motion_turn_timeout && g_motion_done == 900);
-
+    assert(!motion_busy() && !wz && g_motion_done==920);
     motion_turn(-90);
     for (int i = 0; i < 600; ++i) { tick(0, 0, -2, 0); }
     assert(!motion_busy() && g_motion_turn_timeout && wz == 0);
@@ -125,16 +122,19 @@ static void translation(void)
     for (int i = 0; i < 100; ++i) { tick(1, -1, 0, 0); }
     int32_t x, y;
     motion_get_pose(&x, &y, NULL);
-    assert(x == 20 && y == -40);  /* distinct KX/KY, all steps < 1 mm */
+    assert(x == 20 && y == -40);  /* synthetic IMU positions */
     reset();
     motion_move(0, -100);
     tick(50, -250, 0, 0);          /* right distance reached, 10 mm forward drift */
     settle();
-    assert(motion_busy() && vx < 0 && vy == 0);
+    assert(!motion_busy() && !vx && !vy);
     tick(-50, 0, 0, 0);
     settle();
     assert(!motion_busy());
-
+    reset();
+    motion_move(100,0);
+    tick(550,0,0,0);
+    assert(!motion_busy() && !vx && g_motion_done==110);
     reset();
     tick(0, 0, 0, 9000);
     motion_move(-1000, 0);
@@ -172,10 +172,10 @@ static void final_six_mm(int sign)
     tick(0, 0, 0, 0);
     assert(vx == sign * 7);
     /* 0.2 mm per tick unit at KX=50: replay the final six millimetres. */
-    for (int i = 0; i < 199; ++i) { tick(sign * 50, 0, 0, 0); }
-    tick(sign * 20, 0, 0, 0);
+    for (int i = 0; i < 196; ++i) { tick(sign * 50, 0, 0, 0); }
+    for (int i = 0; i < 34; ++i) { tick(sign * 5, 0, 0, 0); }
     for (int i = 0; i < 20; ++i) { tick(0, 0, 0, 0); }
-    assert(motion_busy() && g_motion_remain_mm == 6 && vx * sign >= 18);
+    assert(motion_busy() && g_motion_remain_mm == 6 && vx * sign == 8);
     tick(sign * 30, 0, 0, 0);
     settle();
     assert(!motion_busy() && !g_motion_move_stalled && vx == 0);
@@ -183,6 +183,42 @@ static void final_six_mm(int sign)
     motion_move(sign * 6, 0);
     for (int i = 0; i < 55; ++i) { tick(0, 0, 0, 0); }
     assert(!motion_busy() && g_motion_move_stalled && vx == 0 && vy == 0 && wz == 0);
+}
+
+static void automatic_braking(void)
+{
+    for(int sign=-1;sign<=1;sign+=2) {
+        reset();
+        motion_move(sign*1000,0);
+        for(int i=0;i<97;i++) tick(sign*50,0,0,0);
+        assert(g_motion_remain_mm==30 && !motion_busy() && !vx);
+        tick(sign*215,0,0,0);  /* residual travel past target */
+        for(int i=0;i<20;i++) {tick(0,0,0,0);assert(!vx && !vy && !wz);}
+        reset();
+        assert(nav_add_point(0,sign*500,0,0));
+        assert(nav_add_point(1000,sign*500,0,0));
+        nav_run_path();
+        tick(0,0,0,0);
+        assert(sign*vy>0);
+        tick(0,sign*1280,0,0);
+        for(int i=0;i<20;i++) { tick(0,0,0,0);assert(!vx && !vy && !wz); }
+        assert(!nav_busy() && !nav_path_completed());
+        reset();
+        assert(nav_turn_to(sign*900));
+        tick(0,0,0,0);assert(wz*sign>0);
+        tick(0,0,0,sign*9200);
+        for(int i=0;i<20;i++) { tick(0,0,0,0); assert(!wz); }
+        assert(!nav_busy());
+    }
+    /* Same position, faster approach must start braking earlier. */
+    for(int a=0;a<=1;a++) {
+        approach_t slow={.rpm=36},fast={.rpm=36};
+        int low=profile_approach(&slow,70,40,4.5f,96,8,50,a);
+        int high=profile_approach(&fast,70,330,4.5f,96,8,50,a);
+        assert(low>high && high>0);
+        assert(!profile_approach(&fast,12,330,4.5f,96,8,50,a));
+    }
+    puts("PASS: predictive braking, both signs, waypoint and turn latches, no reverse after overshoot");
 }
 
 static void waypoint_dwell(void)
@@ -268,11 +304,12 @@ static void supervised_trial(void)
 
 int main(void)
 {
+    automatic_braking();
     supervised_trial();
     for (int sign = -1; sign <= 1; sign += 2) {
         relative_turn(sign * 90, true);
         relative_turn(sign * 360, true);
-        relative_turn(sign * 90, false);
+
         relative_turn(sign, true);
     }
     assert(travel_profile(2000,96)==96);
@@ -283,6 +320,6 @@ int main(void)
     final_six_mm(1);
     final_six_mm(-1);
     waypoint_dwell();
-    puts("PASS: relative turns, IMU loss/recovery, settling, timeout, X/Y odometry and line tracking");
+    puts("PASS: relative turns, IMU-only, dropout stop, settling, timeout, X/Y odometry and line tracking");
     return 0;
 }

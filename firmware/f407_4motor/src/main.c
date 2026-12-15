@@ -8,9 +8,9 @@
  *   4) 串口命令控制（m/a/s/b/v/e/r/i/!）
  *   5) PC13 心跳灯
  *
- * 上电默认：全部电机停止（PWM=0，滑行），等待串口命令。
+ * 上电默认：全部电机短接制动，等待串口命令。
  */
-#define APP_VERSION     "1.3.2-field"
+#define APP_VERSION     "1.4.0-survey"
 
 #include "board_config.h"
 #include "clock.h"
@@ -29,6 +29,7 @@
 #include "servo.h"
 #include "k230.h"
 #include "trial.h"
+#include "teach.h"
 
 #if CONSOLE_UART_SEL == UART_SEL_USART1
 #define CONSOLE_DESC    "USART1 (PA9=TX, PA10=RX)"
@@ -135,14 +136,12 @@ int main(void)
     speed_ctrl_init();     /* 闭环速度控制 */
     speed_ctrl_set_gains(cfg->wheel_kp100, cfg->wheel_ki100);
     motion_init();         /* 里程计运动 */
-    if (imu_init()) {      /* MPU-6050（I2C2: PB10/PB11）*/
-        log_printf("[IMU] %s\r\n", imu_ok() ? "已加载安装标定" : "请水平静置后发送 imucal，当前使用编码器");
-    } else {
-        log_printf("[IMU] 未检测到 MPU-6050（航向仅用编码器）\r\n");
-    }
+    if (imu_init()) log_printf("[IMU] sensor online, require level/tilt/level\r\n");
+    else log_printf("[IMU] sensor offline, pose disabled\r\n");
     nav_init();            /* 绝对坐标导航 */
     chassis_init();        /* 麦轮底盘运动学 */
     console_init();
+    teach_init();
 
     /* 应用已加载的里程计与路径配置。 */
 
@@ -180,6 +179,15 @@ int main(void)
     uint32_t last_speed = millis();
 
     while (1) {
+        bool neutral=true;
+        for(unsigned i=0;i<4;i++) if(speed_ctrl_get(i)->target || motor_get_duty(i)) neutral=false;
+        imu_poll(neutral);
+        if (!imu_ok() && (motion_busy() || nav_busy())) {
+            trial_stop("IMU");
+            motion_stop();
+            nav_stop();
+        }
+        teach_poll();
         stepper_poll();
         console_poll();
         k230_poll();
@@ -189,7 +197,7 @@ int main(void)
         if (elapsed_ms >= SPEED_PERIOD_MS) {
             last_speed = now;
             encoder_poll(elapsed_ms);         /* 先更新编码器测速 */
-            motion_update(elapsed_ms);    /* 同周期采样陀螺、更新里程计和运动控制 */
+            motion_update(elapsed_ms);    /* 读取 IMU 位姿，更新位置控制 */
             trial_tick();
             nav_update(elapsed_ms);           /* 绝对坐标导航 + 路径推进 */
             speed_ctrl_update(elapsed_ms);

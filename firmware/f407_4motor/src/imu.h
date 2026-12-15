@@ -17,12 +17,16 @@
 /* 初始化 I2C + MPU6050。返回 false 表示没检测到器件 */
 bool imu_init(void);
 
-/* 水平静置标定。z_sign=0 由重力确定竖直方向，平装时可显式指定 +1 或 -1。 */
-bool imu_calibrate(int z_sign);
-
-/* 仅在读到本周期三轴陀螺数据时返回 true，delta_cd 为该周期的转角（0.01°）。 */
-bool imu_update(uint32_t dt_ms, int32_t *delta_cd);
-
+#include "inertial.h"
+/* Stage 0 level, 1 nose up, 2 level again or refresh bias on a known mount. */
+bool imu_setup(unsigned stage);
+void imu_set_mount(const mounting_t *mount);
+const mounting_t *imu_mount(void);
+const inertial_t *imu_data(void);
+void imu_poll(bool neutral);
+void imu_reset_pose(void);
+void imu_begin_leg(void);
+bool imu_sample(int16_t axes[6]);
 /* 航向角，单位 0.01 度，累加值 */
 int32_t imu_yaw_cd(void);
 

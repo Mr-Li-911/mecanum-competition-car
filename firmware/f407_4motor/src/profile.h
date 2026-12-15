@@ -11,4 +11,7 @@ int32_t profile_slew(float *rpm, float goal, uint32_t ms);
 bool profile_valid(const profile_config_t *p);
 /* error in mm or tenths of degrees; scale converts one chassis RPM to units/s. */
 int32_t profile_step(float *rpm, float error, float scale, int cap, int crawl, uint32_t ms);
+typedef struct { float rpm; bool slowing; } approach_t;
+int32_t profile_approach(approach_t *plan,float remaining,float velocity,float scale,
+                         int cap,int crawl,unsigned ms,bool angular);
 #endif

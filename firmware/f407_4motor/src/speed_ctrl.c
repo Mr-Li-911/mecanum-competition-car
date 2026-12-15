@@ -10,7 +10,7 @@
  * 实测开环：占空比 800 -> 约 250 RPM，所以静态增益约 0.31 RPM/duty
  *
  * 抗积分饱和：I_MAX 按 Ki*I_MAX ≈ 满量程的一半折算
- * 死区：目标为 0 且误差小时直接停，避免嗡嗡抖动
+ * 目标为 0 时直接制动，减速期间禁止 PI 反向驱动
  */
 #include <stddef.h>
 
@@ -67,10 +67,18 @@ void speed_ctrl_set_target(uint8_t idx, int32_t rpm)
     if (idx >= 4U) {
         return;
     }
+    /* Shed stored drive effort as the outer loop reduces its speed limit. */
+    int32_t old=s_c[idx].target;
+    if ((old>0 && rpm<old) || (old<0 && rpm>old)) {
+        if ((old>0)==(rpm>0)) s_c[idx].integral=s_c[idx].integral*rpm/old;
+        else s_c[idx].integral=0;
+    }
     s_c[idx].target = clamp32(rpm, -1000, 1000);
     g_speed_target[idx] = s_c[idx].target;
     if (s_c[idx].target == 0) {
-        s_c[idx].integral = 0;          /* 目标为 0 时清积分，避免停不下来 */
+        s_c[idx].integral = 0;
+        s_c[idx].duty = g_speed_duty[idx] = 0;
+        motor_brake(idx);
     }
 }
 
@@ -92,6 +100,13 @@ void speed_ctrl_update(uint32_t ms)
         s_c[i].actual = actual;
         g_speed_actual[i] = actual;
 
+        /* Never integrate negative speed error or apply reverse torque
+           to hold zero. Every stop, including link loss, latches both inputs high. */
+        if(!target) {
+            s_c[i].integral=s_c[i].duty=g_speed_duty[i]=0;
+            motor_brake(i);
+            continue;
+        }
         if (!s_enabled) {
             /* 开环：按比例换算 */
             duty = (target * OPENLOOP_DUTY_PER_RPM_X100) / 100;
@@ -104,15 +119,7 @@ void speed_ctrl_update(uint32_t ms)
         int32_t err = target - actual;
 
         /* 死区 */
-        if (target == 0) {
-            if (actual > -DEADZONE_RPM && actual < DEADZONE_RPM) {
-                s_c[i].integral = 0;
-                s_c[i].duty = 0;
-                motor_brake(i);       /* 正常停车：短接抱死，不是自由滑行 */
-                g_speed_duty[i] = 0;
-                continue;
-            }
-        } else if (err > -DEADZONE_RPM && err < DEADZONE_RPM) {
+        if (err > -DEADZONE_RPM && err < DEADZONE_RPM) {
             err = 0;
         }
 
@@ -123,6 +130,10 @@ void speed_ctrl_update(uint32_t ms)
         duty = (s_kp_x100 * err + s_ki_x100 * s_c[i].integral) / 100;
         duty = clamp32(duty, -MOTOR_DUTY_MAX, MOTOR_DUTY_MAX);
 
+        if ((target>0 && duty<0) || (target<0 && duty>0)) {
+            duty=0;
+            s_c[i].integral=0;
+        }
         s_c[i].duty = (int16_t)duty;
         motor_set_duty(i, s_c[i].duty);
         g_speed_duty[i] = s_c[i].duty;

@@ -2,11 +2,10 @@
  * motion.h -- 里程计（世界坐标位姿）与定距/定角运动
  *
  * 位姿（世界坐标系，右手系）：
- *   x+ = 上电时的车头方向     y+ = 上电时的车左侧
+ *   x+ = 清零时的车头方向     y+ = 清零时的车左侧
  *   θ+ = 逆时针（左转）       单位 0.1°
  *
- * 累计方式：每个控制周期取编码器增量（车体系），
- *           按当前航向旋转到世界系后累加。
+ * 位置与航向来自 IMU，失效时停止定位，不使用轮式里程。
  */
 #ifndef MOTION_H
 #define MOTION_H
@@ -53,16 +52,16 @@ extern int32_t g_motion_remain_mm, g_motion_spd, g_motion_valong;
 extern bool g_motion_using_imu;
 extern bool g_motion_turn_timeout;
 extern bool g_motion_move_stalled;
-extern volatile int32_t g_body_w;  /* 自 zero 以来的原始转向编码器单位，供 KW 标定 */
+
 
 /** 平移时的航向 / 横向偏差反馈，返回限幅后的 RPM 指令。 */
 int16_t motion_heading_hold(int32_t reference_d10);
 int16_t motion_cross_correction(int32_t offset_mm, int32_t velocity_mm_s);
 
-/** 实测车体速度 mm/s（低通后），供位置控制器阻尼用 */
+/** 实测车体速度 mm/s（IMU 投影），供位置控制器阻尼用 */
 void motion_get_body_speed(int32_t *vx_mm_s, int32_t *vy_mm_s);
 
-/** IMU 航向被外部清零后，重新对齐融合基准 */
+/** IMU 航向被外部清零后，重新对齐角度基准 */
 void motion_resync_imu(void);
 
 /** 三角函数（角度 x0.1°，结果 x1000），供 nav 使用 */
