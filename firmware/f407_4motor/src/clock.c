@@ -26,12 +26,15 @@ static uint32_t s_apb2_hz   = 16000000U;
 static uint32_t s_cycles_per_us = 16U;
 static bool     s_hse_ok;
 
+void servo_tick(void);   /* local timer-paced servo ramp, servo.c */
+
 /* ============================================================================
  * SysTick / 毫秒节拍
  * ==========================================================================*/
 void SysTick_Handler(void)
 {
     s_ms_ticks++;
+    servo_tick();
 }
 
 uint32_t millis(void)

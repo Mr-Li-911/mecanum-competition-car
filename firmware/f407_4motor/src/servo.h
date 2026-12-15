@@ -49,4 +49,17 @@ int16_t servo_get_angle(uint8_t idx);
 uint16_t servo_get_pulse_us(uint8_t idx);
 bool servo_is_released(uint8_t idx);
 
+/**
+ * Start a local, deterministic 50 Hz (20 ms) jerk-limited ramp on an already
+ * energised channel.  The channel must currently output a non-zero pulse.
+ * duration_ms is rounded up to whole 20 ms PWM frames (1..60000 ms).
+ * A manual servo command cancels an active ramp.
+ */
+bool servo_ramp_start(uint8_t idx, uint16_t target_us, uint32_t duration_ms);
+void servo_ramp_cancel(void);
+bool servo_ramp_active(void);
+
+/** Advance the local ramp.  Called once per millisecond from SysTick_Handler. */
+void servo_tick(void);
+
 #endif /* SERVO_H */

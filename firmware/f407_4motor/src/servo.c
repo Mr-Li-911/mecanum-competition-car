@@ -27,6 +27,7 @@ void servo_init(void)
 void servo_release(uint8_t idx)
 {
     if (idx >= SERVO_COUNT) return;
+    servo_ramp_cancel();
     servo_pwm_write(idx, 0);
     g_servo_pulse_us[idx] = 0;
 }
@@ -34,6 +35,7 @@ void servo_release(uint8_t idx)
 void servo_set_angle(uint8_t idx, int16_t angle)
 {
     if (idx >= SERVO_COUNT) return;
+    servo_ramp_cancel();
     if (angle < 0) angle = 0;
     if (angle > SERVO_ANGLE_MAX) angle = SERVO_ANGLE_MAX;
     const servo_limits_t *p = &config_get()->servo[idx];
@@ -47,6 +49,7 @@ void servo_set_angle(uint8_t idx, int16_t angle)
 void servo_set_pulse_us(uint8_t idx, uint16_t pulse)
 {
     if (idx >= SERVO_COUNT) return;
+    servo_ramp_cancel();
     const servo_limits_t *p = &config_get()->servo[idx];
     if (pulse < p->min_us) pulse = p->min_us;
     if (pulse > p->max_us) pulse = p->max_us;
@@ -60,6 +63,7 @@ bool servo_configure(uint8_t idx, uint16_t min_us, uint16_t max_us, uint16_t cen
 {
     servo_limits_t limits = {min_us, max_us, center_us};
     if (idx >= SERVO_COUNT || !servo_limits_valid(&limits)) return false;
+    servo_ramp_cancel();
     config_get()->servo[idx] = limits;
     if (!servo_is_released(idx)) servo_set_angle(idx, g_servo_angle[idx]);
     return true;
@@ -83,4 +87,99 @@ uint16_t servo_get_pulse_us(uint8_t idx)
 bool servo_is_released(uint8_t idx)
 {
     return servo_get_pulse_us(idx) == 0;
+}
+
+/* ---- Local deterministic servo ramp ---------------------------------------
+ * The BLE link delivers host-generated steps unevenly (roughly 15 ms median
+ * with multi-millisecond jitter).  This ramp is advanced from the 1 ms SysTick
+ * and changes the PWM compare value every 20 ms, matching the 50 Hz servo
+ * frame.  Position is a jerk-limited S curve with triangular acceleration:
+ *   first half:  p'(u) = 16u^2 (0..0.25), -16u^2+16u-2 (0.25..0.5)
+ *   second half: p(u) = 1 - p(1-u)
+ * Peak pulse speed is 2 * average, peak acceleration 8D/T^2.
+ */
+#define SERVO_RAMP_PERIOD_MS      20U
+#define SERVO_RAMP_MAX_DURATION   60000U
+#define SERVO_RAMP_MAX_STEPS      (SERVO_RAMP_MAX_DURATION / SERVO_RAMP_PERIOD_MS)
+
+static uint16_t s_ramp_pulses[SERVO_RAMP_MAX_STEPS + 1U];
+static uint16_t s_ramp_steps;
+static uint16_t s_ramp_index;
+static uint8_t s_ramp_channel;
+static uint8_t s_ramp_div;
+static volatile bool s_ramp_active;
+
+void servo_ramp_cancel(void)
+{
+    s_ramp_active = false;
+}
+
+bool servo_ramp_active(void)
+{
+    return s_ramp_active;
+}
+
+static double ramp_half(double x)
+{
+    if (x <= 0.25) return (16.0 / 3.0) * x * x * x;
+    return -(16.0 / 3.0) * x * x * x + 8.0 * x * x - 2.0 * x + 1.0 / 6.0;
+}
+
+static double ramp_position(double u)
+{
+    if (u <= 0.5) return ramp_half(u);
+    return 1.0 - ramp_half(1.0 - u);
+}
+
+bool servo_ramp_start(uint8_t idx, uint16_t target_us, uint32_t duration_ms)
+{
+    if (idx >= SERVO_COUNT || duration_ms < 1U || duration_ms > SERVO_RAMP_MAX_DURATION)
+        return false;
+    uint16_t start = g_servo_pulse_us[idx];
+    if (start == 0U) return false;                 /* energise first with J or J U */
+    const servo_limits_t *p = &config_get()->servo[idx];
+    if (target_us < p->min_us || target_us > p->max_us) return false;
+    servo_ramp_cancel();
+
+    uint32_t steps = (duration_ms + SERVO_RAMP_PERIOD_MS - 1U) / SERVO_RAMP_PERIOD_MS;
+    if (steps < 1U || steps > SERVO_RAMP_MAX_STEPS) return false;
+    double delta = (double)target_us - (double)start;
+    for (uint32_t k = 0U; k <= steps; ++k) {
+        double value = (double)start + delta * ramp_position((double)k / (double)steps);
+        int32_t rounded = (int32_t)(value + 0.5);
+        if (rounded < (int32_t)p->min_us) rounded = (int32_t)p->min_us;
+        if (rounded > (int32_t)p->max_us) rounded = (int32_t)p->max_us;
+        s_ramp_pulses[k] = (uint16_t)rounded;
+    }
+    s_ramp_pulses[0] = start;
+    s_ramp_pulses[steps] = target_us;
+
+    s_ramp_channel = idx;
+    s_ramp_steps = (uint16_t)steps;
+    s_ramp_index = 1U;
+    s_ramp_div = 0U;
+    s_ramp_active = true;
+    return true;
+}
+
+void servo_tick(void)
+{
+    if (!s_ramp_active) return;
+    if (++s_ramp_div < SERVO_RAMP_PERIOD_MS) return;
+    s_ramp_div = 0U;
+    if (s_ramp_index > s_ramp_steps) {
+        s_ramp_active = false;
+        return;
+    }
+    uint16_t pulse = s_ramp_pulses[s_ramp_index];
+    uint8_t idx = s_ramp_channel;
+    servo_pwm_write(idx, pulse);
+    g_servo_pulse_us[idx] = pulse;
+    const servo_limits_t *p = &config_get()->servo[idx];
+    uint32_t span = p->max_us - p->min_us;
+    if (span != 0U && pulse >= p->min_us && pulse <= p->max_us) {
+        g_servo_angle[idx] = (int16_t)(((uint32_t)(pulse - p->min_us) * SERVO_ANGLE_MAX + span / 2U) / span);
+    }
+    if (s_ramp_index >= s_ramp_steps) s_ramp_active = false;
+    else s_ramp_index++;
 }

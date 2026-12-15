@@ -114,6 +114,7 @@ void console_print_help(void)
     echo("  trial [ping | X mm | Y mm | T deg]  跑图单段，450ms 无心跳停，S 急停\r\n");
     echo("  J <1..3> <0..270>  1云台 2载物台 3夹爪；J S 查看状态\r\n");
     echo("  J C [ch] / J R [ch]  回中 / 释放；J U <ch> <us> 直接给脉宽\r\n");
+    echo("  J M <ch> <us> <ms>  已输出通道本地 50Hz 平滑斜坡（20..60000ms）\r\n");
     echo("  J P <ch> <min> <max> <center>  标定脉宽；J B <-1..270> 云台启动角，-1释放\r\n");
     echo("  k230 [TRA1|TRA2|TRA3|YOLO|STOP]  查看或测试视觉接口\r\n");
     echo("  qr [scan|plan]  查看任务码、通知 ESP32 扫码、预览取放顺序\r\n");
@@ -791,6 +792,20 @@ static void cmd_servo(char *args)
             next_token(&args)) goto invalid;
         config_get()->gimbal_boot_deg = (int16_t)value;
         log_printf("[J] boot=%ld; save 后下次上电生效\r\n", value);
+        return;
+    }
+    if (action == 'm') {
+        long channel_m, target_us, duration_ms;
+        if (!parse_long(next_token(&args), 1, SERVO_COUNT, &channel_m) ||
+            !parse_long(next_token(&args), 500, 2500, &target_us) ||
+            !parse_long(next_token(&args), 20, 60000, &duration_ms) ||
+            next_token(&args)) goto invalid;
+        uint8_t m_idx = (uint8_t)(channel_m - 1);
+        const servo_limits_t *m_limits = &config_get()->servo[m_idx];
+        if (target_us < (long)m_limits->min_us || target_us > (long)m_limits->max_us ||
+            !servo_ramp_start(m_idx, (uint16_t)target_us, (uint32_t)duration_ms))
+            goto invalid;
+        log_printf("[J%ld] RAMP %ldus %ldms\r\n", channel_m, target_us, duration_ms);
         return;
     }
     const char *number = (action == 'p' || action == 'u') ? next_token(&args) : op;

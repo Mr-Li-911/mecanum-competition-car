@@ -11,10 +11,11 @@ SUITES = {
     "imu_mount": ("imu_mount",),
     "motion_nav": ("motion", "nav", "profile", "trial"),
     "stepper": ("stepper",),
+    "servo": ("servo",),
 }
 DEFINES = """BOARD_CONFIG_H ENCODER_CPR=1320 SPEED_PERIOD_MS=50
 K230_UART_BAUD=115200 BOARD_UART_BAUD=115200 UART_SEL_USART1=1
-UART_SEL_USART2=2 UART_SEL_UART4=4 ZDT_UART_SEL=4 CONSOLE_UART_SEL=1""".split()
+UART_SEL_USART2=2 UART_SEL_UART4=4 ZDT_UART_SEL=4 CONSOLE_UART_SEL=1 FIELD_TEST_BOOT=1""".split()
 
 
 def run_c_tests():
@@ -32,5 +33,6 @@ def run_c_tests():
 if __name__ == "__main__":
     run_c_tests()
     for test in ["tools/test_field.py", "tools/test_field_trial.py",
+                 "tools/test_gimbal_ramp.py",
                  "esp32/qr_bridge/tests/qr_test.py"]:
         subprocess.run([sys.executable, "-B", test], cwd=ROOT, check=True)
