@@ -21,6 +21,8 @@ static bool waiting, running, reset_requested, energized;
 static uint32_t sent, delay_start, delay_ms_next, started, last_progress, timeout_ms;
 static int32_t pulses;
 static int64_t position, target, best_error;
+static int64_t start_position, settle_anchor, tolerance;
+static uint8_t settled;
 static uint16_t speed, limit_ma, actual_ma;
 static uint8_t flags;
 
@@ -77,8 +79,10 @@ static void issue(void)
     case ST_ENABLE: case ST_DISABLE:
         request(0xf3, (uint8_t[]){0xab,phase==ST_ENABLE,0}, 3, 4); break;
     case ST_MOVE:
+        /* Emm FD mode 02: relative to the live position, like our encoder
+           target. Mode 00 uses the last commanded point even after release. */
         request(0xfd, (uint8_t[]){pulses<0,speed>>8,speed,80,
-                mag>>24,mag>>16,mag>>8,mag,0,0}, 10, 4); break;
+                mag>>24,mag>>16,mag>>8,mag,2,0}, 10, 4); break;
     case ST_STOP: request(0xfe, (uint8_t[]){0x98,0}, 2, 4); break;
     default: break;
     }
@@ -107,15 +111,32 @@ static void handle_position(const uint8_t *p)
     uint32_t mag = ((uint32_t)p[3]<<24) | ((uint32_t)p[4]<<16) | ((uint32_t)p[5]<<8) | p[6];
     position = p[2] ? -(int64_t)mag : (int64_t)mag;
     if (!running) {
+        start_position = position;
         target = position + (int64_t)pulses*65536/3200;
         best_error = llabs(target-position);
+        /* Limit to 1/256 turn and 10% of the requested distance. Even
+           the shortest jog must move before it can qualify as reached. */
+        tolerance = best_error/10;
+        if (tolerance > 256) tolerance = 256;
+        settled = 0;
         energized = true;  /* Even a missing enable ACK must be treated as energized. */
         schedule(ST_ENABLE, 0);
         return;
     }
     int64_t error = llabs(target-position);
     uint32_t now = millis();
-    if (error <= 40 && (flags & 2U)) {
+    /* A 1-turn test settled 98 counts beyond target with reached set.
+       Require three consecutive in-band readings with little motion.
+       Waiting for the samples must not extend the stall watchdog. */
+    if (!(flags & 2U) || error > tolerance) {
+        settled = 0;
+    } else if (!settled || llabs(position-settle_anchor) > 40) {
+        settle_anchor = position;
+        settled = 1;
+    } else {
+        ++settled;
+    }
+    if (settled >= 3) {
         running = false;
         schedule(ST_STOP, 0);
     } else if (now - started >= timeout_ms) {
@@ -292,7 +313,7 @@ void stepper_report(void)
     static const char *const names[] = {"idle","config","limit","verify_limit","status","current",
         "position","enable","move","monitor","stop","disable","check_off","latched",
         "read_cfg","read_home","read_io"};
-    log_printf("[STEP] state=%s busy=%u fault=%s flags=0x%02X current=%u mA limit=%ld effective=%u mA pos=%ld raw\r\n",
+    log_printf("[STEP] state=%s busy=%u fault=%s flags=0x%02X current=%u mA limit=%ld effective=%u mA pos=%ld raw start=%ld target=%ld\r\n",
         names[phase], (unsigned)stepper_busy(), fault ? fault : "none", flags, actual_ma,
-        (long)config_get()->step_limit_ma, limit_ma, (long)position);
+        (long)config_get()->step_limit_ma, limit_ma, (long)position, (long)start_position, (long)target);
 }

@@ -3,7 +3,9 @@
 [![离线检查](https://github.com/xingxue-ux/mecanum-competition-car/actions/workflows/checks.yml/badge.svg)](https://github.com/xingxue-ux/mecanum-competition-car/actions/workflows/checks.yml)
 [![License](https://img.shields.io/badge/license-GPL--3.0--only-blue)](LICENSE)
 
-四轮麦克纳姆底盘的 STM32F407 固件、ESP32-S3 蓝牙扫码程序和上位机调试工具。当前基线为 `v1.3.1-field`，用于单段运动、静态视觉联调和离线测试。自动取放、码垛与整场连续运行仍在开发。
+四轮麦克纳姆底盘的 STM32F407 固件、ESP32-S3 蓝牙扫码程序和上位机调试工具。当前实车主控为 `v1.3.2-field`。已验证 X42S 通信与电机编码器回位，滑块行程和上下方向仍待实测。自动取放、码垛与整场连续运行仍在开发。
+
+**接手调试请先读 [交接文档](docs/handover.md) 和 [12 月 15 日丝杆联调日志](docs/2026-12-15-x42s.md)。** 升降测试已暂停，未执行下降 5 mm。
 
 [实车问题](https://github.com/xingxue-ux/mecanum-competition-car/issues/new?template=field-test.yml) · [软件问题或建议](https://github.com/xingxue-ux/mecanum-competition-car/issues/new?template=software.yml) · [提交 PR](CONTRIBUTING.md) · [现场调试和已知问题](docs/field-notes.md)
 

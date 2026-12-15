@@ -65,6 +65,7 @@ void uart_write(uart_id_t id, const uint8_t *tx, uint32_t n)
         break;
     case 0xfd:
         assert((flags&1) && drive_limit<=cfg.step_limit_ma && n==13);
+        assert(tx[10]==2 && tx[11]==0); /* from actual position, immediate */
         moves++; break;
     case 0xfe: stops++; break;
     default: assert(0);
@@ -129,5 +130,35 @@ int main(void)
 
     flags=4; assert(stepper_move(3200,30)); advance(200);
     expect_fault("DRIVER_FAULT_OR_LIMIT");
-    puts("PASS: startup, local current cap, encoder stall, overcurrent, lost ACK, telemetry timeout, signed move and fault reset");
+
+    /* Replay the measured 1 mm move. A stable +98 counts is acceptable. */
+    pos=6643;
+    assert(stepper_move(3200,30)); advance(150);
+    pos=72277; flags|=2; advance(30);
+    assert(stepper_busy());
+    advance(160); stepper_report();
+    assert(!stepper_busy() && !(flags&1) && strstr(status,"fault=none"));
+    assert(strstr(status,"start=6643 target=72179"));
+
+    /* Ignore an early reached bit while still drifting through the window. */
+    flags=0;
+    assert(stepper_move(-3200,30)); advance(150);
+    flags|=2;
+    for(int delta=240; delta>=-240; delta-=80) {
+        pos=6741+delta; advance(28); assert(stepper_busy());
+    }
+    flags=1; pos=6741; advance(80); assert(stepper_busy());
+    flags=3; advance(180); stepper_report();
+    assert(!stepper_busy() && !(flags&1) && strstr(status,"fault=none"));
+
+    flags=0; assert(stepper_move(8,10)); advance(150);
+    flags|=2; advance(550); /* a stationary 8-pulse move must still fail */
+    expect_fault("NO_ENCODER_PROGRESS");
+    assert(stepper_move(3200,30)); advance(150);
+    pos+=65536+257; flags|=2; advance(700);
+    expect_fault("NO_ENCODER_PROGRESS");
+    assert(stepper_move(-3200,30)); advance(150);
+    pos-=65536; advance(700); /* never asserted reached */
+    expect_fault("NO_ENCODER_PROGRESS");
+    puts("PASS: startup, current cap, stall, overcurrent, lost ACK, timeout, signed moves, settling and fault reset");
 }

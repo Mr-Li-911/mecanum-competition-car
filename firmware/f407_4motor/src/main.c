@@ -10,7 +10,7 @@
  *
  * 上电默认：全部电机停止（PWM=0，滑行），等待串口命令。
  */
-#define APP_VERSION     "1.3.1-field"
+#define APP_VERSION     "1.3.2-field"
 
 #include "board_config.h"
 #include "clock.h"
