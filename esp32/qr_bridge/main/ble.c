@@ -37,6 +37,8 @@ static int access_rx(uint16_t conn,uint16_t handle,struct ble_gatt_access_ctxt *
         if (b=='\r' || b=='\n') {
             if (!discard && used==4 && !memcmp(rx,"cam?",4)) {
                 scanner_status();
+            } else if (!discard && used==4 && !memcmp(rx,"cam!",4)) {
+                scanner_snapshot_request();
             } else if (!discard && used && rx[0]!='@') {
                 rx[used++]='\n';
                 uart_write_bytes(UART_NUM_1,rx,used);
@@ -123,10 +125,21 @@ void ble_send(const uint8_t *data,size_t len)
         uint16_t mtu=ble_att_mtu(conn);
         if (mtu<=3) return;
         size_t n=len<mtu-3u?len:mtu-3u;
-        struct os_mbuf *packet=ble_hs_mbuf_from_flat(data,n);
-        if (!packet || ble_gatts_notify_custom(conn,tx_handle,packet)) return;
+        /* Controller buffers are smaller than a camera frame. Retry a failed
+         * notification with the same bytes after yielding, and pace successful
+         * chunks so multi-kilobyte snapshots do not drop their tail. */
+        int rc=BLE_HS_ENOMEM;
+        for (unsigned attempt=0; attempt<1000U; attempt++) {
+            struct os_mbuf *packet=ble_hs_mbuf_from_flat(data,n);
+            if (packet) rc=ble_gatts_notify_custom(conn,tx_handle,packet);
+            else rc=BLE_HS_ENOMEM;
+            if (rc==0) break;
+            if ((uint16_t)atomic_load(&peer)!=conn) return;
+            vTaskDelay(pdMS_TO_TICKS(2));
+        }
+        if (rc!=0) return;
         data+=n;
         len-=n;
-        if (len) vTaskDelay(pdMS_TO_TICKS(3));
+        if (len) vTaskDelay(pdMS_TO_TICKS(6));
     }
 }
