@@ -1,0 +1,33 @@
+"""Host integration test. Requires OpenCV, NumPy and GCC."""
+import subprocess
+import tempfile
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+root = Path(__file__).resolve().parents[1]
+lib = root / 'components/quirc/lib'
+src = root.parents[1] / 'firmware/f407_4motor/src'
+
+
+def frame(text, rotate, mirror=False):
+    modules = cv2.QRCodeEncoder_create().encode(text)
+    gray = cv2.resize(modules, None, fx=5, fy=5, interpolation=cv2.INTER_NEAREST)
+    gray = np.rot90(gray, rotate)
+    if mirror:
+        gray = np.fliplr(gray)
+    canvas = np.full((240, 320), 255, np.uint8)
+    y, x = (240-gray.shape[0])//2, (320-gray.shape[1])//2
+    canvas[y:y+gray.shape[0], x:x+gray.shape[1]] = gray
+    return canvas.tobytes()
+
+
+with tempfile.TemporaryDirectory() as folder:
+    exe = Path(folder) / 'qr_test.exe'
+    subprocess.run(['gcc', '-std=c11', '-O2', '-I', lib, '-I', src, root / 'tests/qr_test.c',
+                    src / 'task_code.c', *sorted(lib.glob('*.c')), '-lm', '-o', exe], check=True)
+    example = '132+231+213+132'
+    frames = b''.join(frame(example, i) for i in range(4))
+    frames += frame(example, 0, True) + frame('132+111+213+132', 0)
+    subprocess.run([exe], input=frames, check=True)

@@ -1,0 +1,52 @@
+name: 实车调试
+description: 记录一次偏移、超程、识别失败或机构异常
+title: "[实车] "
+body:
+  - type: markdown
+    attributes:
+      value: "先停稳再记录。公开前去掉姓名、设备地址、绝对路径及二维码照片中的个人信息。"
+  - type: dropdown
+    id: area
+    attributes:
+      label: 模块
+      options:
+        - 底盘与轮速
+        - IMU 与里程
+        - ESP32 蓝牙与扫码
+        - K230 视觉
+        - X42S 升降
+        - 舵机与夹爪
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Git 提交或两块板的版本
+      placeholder: "填写 git rev-parse --short HEAD 的输出及板上版本"
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: 场地和参数
+      description: 起点、朝向、载荷、电源、地面，以及 cal、prof、imu 的相关输出
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 操作步骤和预期结果
+      description: 提供已执行的命令或操作顺序。无需为填表再次运行有风险的动作。
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: 实测结果
+      description: 位移用 mm，转角用度。分开记录车载值和地面值，注明横偏方向、最小边距、终止原因和停车后的四轮输出。
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: 脱敏日志
+      render: text
+      description: 从启动到异常的关键几行，保留时间、错误码及停车验证结果。

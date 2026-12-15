@@ -1,0 +1,298 @@
+/* X42S Emm5.0, address 1, fixed 6B checksum, auto-direction RS485.
+ * One outstanding request. Movement is never retried, including on lost ACK.
+ * Angle feedback is independent of the driver's "reached" and "stall" bits. */
+#include "stepper.h"
+#include "uart.h"
+#include "clock.h"
+#include "config.h"
+#include "log.h"
+#include <string.h>
+#include <stdlib.h>
+
+typedef enum {
+    ST_IDLE, ST_CONFIG, ST_LIMIT, ST_VERIFY_LIMIT, ST_STATUS, ST_CURRENT, ST_POSITION, ST_ENABLE,
+    ST_MOVE, ST_MONITOR, ST_STOP, ST_DISABLE, ST_CHECK_OFF, ST_LATCHED,
+    ST_INFO_CFG, ST_INFO_HOME, ST_INFO_IO
+} phase_t;
+static phase_t phase;
+static const char *fault;
+static uint8_t tx[16], rx[64], tx_len, rx_len, expected;
+static bool waiting, running, reset_requested, energized;
+static uint32_t sent, delay_start, delay_ms_next, started, last_progress, timeout_ms;
+static int32_t pulses;
+static int64_t position, target, best_error;
+static uint16_t speed, limit_ma, actual_ma;
+static uint8_t flags;
+
+static uint16_t be16(const uint8_t *p) { return (uint16_t)((p[0]<<8) | p[1]); }
+
+static void schedule(phase_t next, uint32_t delay)
+{
+    phase = next;
+    waiting = false;
+    delay_start = millis();
+    delay_ms_next = delay;
+}
+
+static void trip(const char *why)
+{
+    if (!fault) {
+        fault = why;
+        log_printf("[STEP] fault=%s; stopping and disabling drive\r\n", why);
+    }
+    running = false;
+    reset_requested = false;
+    schedule(ST_STOP, 0);
+}
+
+static void request(uint8_t code, const uint8_t *data, uint8_t count, uint8_t reply_length)
+{
+    uint8_t stale;
+    while (uart_read_byte(ZDT_UART, &stale)) {}
+    tx[0] = 1; tx[1] = code;
+    if (count) memcpy(tx+2, data, count);
+    tx[2+count] = 0x6b;
+    tx_len = 3+count;
+    rx_len = 0;
+    expected = reply_length;
+    zdt_link_tx_begin();
+    uart_write(ZDT_UART, tx, tx_len);
+    zdt_link_tx_end();
+    sent = millis();
+    waiting = true;
+}
+
+static void issue(void)
+{
+    uint32_t mag = (uint32_t)labs(pulses);
+    switch (phase) {
+    case ST_CONFIG: case ST_VERIFY_LIMIT: case ST_INFO_CFG:
+        request(0x42, (uint8_t[]){0x6c}, 1, 33); break;
+    case ST_INFO_HOME: request(0x22, NULL, 0, 18); break;
+    case ST_INFO_IO: request(0x3d, NULL, 0, 4); break;
+    case ST_LIMIT: request(0x45, (uint8_t[]){0x66,0,limit_ma>>8,limit_ma}, 4, 4); break;
+    case ST_STATUS: case ST_CHECK_OFF: request(0x3a, NULL, 0, 4); break;
+    case ST_CURRENT: request(0x27, NULL, 0, 5); break;
+    case ST_POSITION: request(0x36, NULL, 0, 8); break;
+    case ST_ENABLE: case ST_DISABLE:
+        request(0xf3, (uint8_t[]){0xab,phase==ST_ENABLE,0}, 3, 4); break;
+    case ST_MOVE:
+        request(0xfd, (uint8_t[]){pulses<0,speed>>8,speed,80,
+                mag>>24,mag>>16,mag>>8,mag,0,0}, 10, 4); break;
+    case ST_STOP: request(0xfe, (uint8_t[]){0x98,0}, 2, 4); break;
+    default: break;
+    }
+}
+
+/* A stop ACK alone does not establish loss of holding current. Read ENS as well. */
+static void failed_reply(void)
+{
+    if (phase>=ST_INFO_CFG) {
+        log_printf("[STEP INFO] no valid reply cmd=0x%02X\r\n",tx[1]);
+        schedule(fault ? ST_LATCHED : ST_IDLE,0);
+        return;
+    }
+    if (phase == ST_STOP) { schedule(ST_DISABLE, 0); return; }
+    if (phase == ST_DISABLE) { schedule(ST_CHECK_OFF, 0); return; }
+    if (phase == ST_CHECK_OFF) {
+        if (!fault) fault = "OFF_UNCONFIRMED";
+        schedule(ST_STOP, 400);
+        return;
+    }
+    trip("RS485_OR_ACK");
+}
+
+static void handle_position(const uint8_t *p)
+{
+    uint32_t mag = ((uint32_t)p[3]<<24) | ((uint32_t)p[4]<<16) | ((uint32_t)p[5]<<8) | p[6];
+    position = p[2] ? -(int64_t)mag : (int64_t)mag;
+    if (!running) {
+        target = position + (int64_t)pulses*65536/3200;
+        best_error = llabs(target-position);
+        energized = true;  /* Even a missing enable ACK must be treated as energized. */
+        schedule(ST_ENABLE, 0);
+        return;
+    }
+    int64_t error = llabs(target-position);
+    uint32_t now = millis();
+    if (error <= 40 && (flags & 2U)) {
+        running = false;
+        schedule(ST_STOP, 0);
+    } else if (now - started >= timeout_ms) {
+        trip("MOVE_TIMEOUT");
+    } else if (now - last_progress >= 500U) {
+        trip("NO_ENCODER_PROGRESS");
+    } else {
+        if (best_error-error >= 12) {
+            best_error = error;
+            last_progress = now;
+        }
+        schedule(ST_MONITOR, 15);
+    }
+}
+
+static void reply(const uint8_t *p)
+{
+    switch (phase) {
+    /* Diagnostic requests never enter the configuration/enable/move path.
+       A reported current limit is not a motor nameplate rating. */
+    case ST_INFO_CFG:
+        if (p[2]!=33 || p[3]!=21) { failed_reply(); return; }
+        log_printf("[STEP INFO] pul=%u serial=%u micro=%u driver_max_ma=%u clog=%u rpm=%u ma=%u ms=%u\r\n",
+                   p[5],p[6],p[9],be16(p+14),p[23],be16(p+24),be16(p+26),be16(p+28));
+        schedule(ST_INFO_HOME,0);
+        break;
+    case ST_INFO_HOME:
+        if (p[2]>5 || p[3]>1 || p[16]>1) { failed_reply(); return; }
+        log_printf("[STEP INFO] home=%u dir=%u rpm=%u auto_home=%u\r\n",
+                   p[2],p[3],be16(p+4),p[16]);
+        schedule(ST_INFO_IO,0);
+        break;
+    case ST_INFO_IO:
+        if (p[2]&0xcaU) { failed_reply(); return; }
+        log_printf("[STEP INFO] EN=%u STP=%u DIR=%u DIR_OUT=%u\r\n",
+                   p[2]&1U,(p[2]>>2)&1U,(p[2]>>4)&1U,(p[2]>>5)&1U);
+        schedule(fault ? ST_LATCHED : ST_IDLE,0);
+        break;
+    case ST_CONFIG: case ST_VERIFY_LIMIT: {
+        /* 33-byte Emm config, 1.8 deg, 16 microsteps, Receive/Both ACK,
+         * and driver-local stall protection enabled for loss of the cable. */
+        if (p[2]!=33 || p[3]!=21 || p[4]!=0x19 || p[5]!=2 || p[9]!=16 ||
+            (p[22]!=1 && p[22]!=3) || (p[23]!=1 && p[23]!=2)) {
+            trip("DRIVER_CONFIG"); return;
+        }
+        uint16_t driver_limit = be16(p+14);
+        if (!driver_limit || (phase == ST_VERIFY_LIMIT && driver_limit > limit_ma)) {
+            trip("DRIVER_LIMIT"); return;
+        }
+        if (driver_limit > limit_ma) schedule(ST_LIMIT, 0);
+        else { limit_ma = driver_limit; schedule(ST_STATUS, 0); }
+        break;
+    }
+    case ST_LIMIT: schedule(ST_VERIFY_LIMIT, 0); break;
+    case ST_STATUS:
+        flags = p[2];
+        if ((flags & 0xbcU) || (running && !(flags & 1U))) trip("DRIVER_FAULT_OR_LIMIT");
+        else schedule(ST_CURRENT, 0);
+        break;
+    case ST_CURRENT:
+        actual_ma = be16(p+2);
+        if (actual_ma > limit_ma) trip("PHASE_OVERCURRENT");
+        else schedule(ST_POSITION, 0);
+        break;
+    case ST_POSITION:
+        if (p[2] > 1) trip("BAD_POSITION");
+        else handle_position(p);
+        break;
+    case ST_ENABLE: schedule(ST_MOVE, 0); break;
+    case ST_MOVE:
+        running = true;
+        started = last_progress = millis();
+        schedule(ST_STATUS, 0); break;
+    case ST_STOP: schedule(ST_DISABLE, 0); break;
+    case ST_DISABLE: schedule(ST_CHECK_OFF, 0); break;
+    case ST_CHECK_OFF:
+        flags = p[2];
+        if (flags == 0xE2 || flags == 0xEE) { failed_reply(); return; }
+        if ((flags & 0xbcU) && !fault) fault = "DRIVER_FAULT_OR_LIMIT";
+        if (flags & 1U) { failed_reply(); return; }
+        energized = false;
+        if (reset_requested && !(flags & 0xbcU)) fault = NULL;
+        reset_requested = false;
+        schedule(fault ? ST_LATCHED : ST_IDLE, 0); break;
+    default: break;
+    }
+}
+
+void stepper_poll(void)
+{
+    uint32_t now = millis();
+    if (phase == ST_IDLE || phase == ST_LATCHED) return;
+    if (!waiting) {
+        if (now-delay_start < delay_ms_next) return;
+        if (phase == ST_MONITOR) phase = ST_STATUS;
+        issue();
+        return;
+    }
+    uint8_t b;
+    while (uart_read_byte(ZDT_UART, &b)) {
+        if (rx_len == sizeof(rx)) { failed_reply(); return; }
+        rx[rx_len++] = b;
+    }
+    if (rx_len && millis()-uart_rx_last_tick(ZDT_UART) >= 3U) {
+        const uint8_t *p = rx;
+        unsigned n = rx_len;
+        if (n >= tx_len && !memcmp(p,tx,tx_len)) { p += tx_len; n -= tx_len; }
+        rx_len = 0;
+        /* Both-ACK mode can interleave a four-byte completion notification. */
+        while (n >= 4 && p[0]==1 && p[1]==0xfd && p[2]==0x9f && p[3]==0x6b) {
+            p += 4; n -= 4;
+        }
+        if (n == expected+4U && p[expected]==1 && p[expected+1]==0xfd &&
+            p[expected+2]==0x9f && p[expected+3]==0x6b) n -= 4;
+        if (n == expected && p[0] == 1 && p[1] == tx[1] && p[n-1] == 0x6b) {
+            if (expected == 4 && phase != ST_STATUS && phase != ST_CHECK_OFF &&
+                phase != ST_INFO_IO && p[2] != 2) failed_reply();
+            else reply(p);
+            return;
+        }
+        /* An unrelated completion notification may accompany the next response.
+         * Keep waiting for a valid frame until its bounded deadline. */
+    }
+    if (now-sent >= 100U) failed_reply();
+}
+
+void stepper_init(void)
+{
+    uart_init(ZDT_UART, BOARD_UART_BAUD);
+    rs485_de_init();
+    schedule(ST_STOP, 0);  /* Also covers an MCU-only reset while the drive is powered. */
+    stepper_poll();
+}
+
+bool stepper_busy(void)
+{
+    return energized || (phase >= ST_CONFIG && phase <= ST_MONITOR) || phase>=ST_INFO_CFG;
+}
+
+bool stepper_info(void)
+{
+    if (energized || (phase!=ST_IDLE && phase!=ST_LATCHED)) return false;
+    schedule(ST_INFO_CFG,0);
+    return true;
+}
+
+bool stepper_move(int32_t requested, uint16_t rpm)
+{
+    int32_t ma = config_get()->step_limit_ma;
+    if (phase != ST_IDLE || fault || ma < 1 || ma > 5000 || !rpm || rpm>120 ||
+        requested < -32000 || requested > 32000 || labs(requested) < 8) return false;
+    limit_ma = (uint16_t)ma;
+    pulses = requested; speed = rpm;
+    timeout_ms = 2000U + (uint32_t)((uint64_t)labs(pulses)*90000U/(3200U*speed));
+    schedule(ST_CONFIG, 0);
+    return true;
+}
+
+void stepper_stop(void)
+{
+    running = false;
+    schedule(ST_STOP, 0);
+}
+
+void stepper_reset(void)
+{
+    if (stepper_busy()) return;
+    reset_requested = true;
+    schedule(ST_STOP, 0);
+}
+
+void stepper_report(void)
+{
+    static const char *const names[] = {"idle","config","limit","verify_limit","status","current",
+        "position","enable","move","monitor","stop","disable","check_off","latched",
+        "read_cfg","read_home","read_io"};
+    log_printf("[STEP] state=%s busy=%u fault=%s flags=0x%02X current=%u mA limit=%ld effective=%u mA pos=%ld raw\r\n",
+        names[phase], (unsigned)stepper_busy(), fault ? fault : "none", flags, actual_ma,
+        (long)config_get()->step_limit_ma, limit_ma, (long)position);
+}

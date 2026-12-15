@@ -1,0 +1,52 @@
+/**
+ * servo.h -- three independent hobby-servo outputs
+ *
+ * Channel mapping:
+ *   1 = gimbal servo    PE5 / TIM9_CH1, boot target 0 degrees
+ *   2 = stage servo     PB9 / TIM11_CH1
+ *   3 = gripper servo   PE6 / TIM9_CH2
+ *
+ * All outputs use a 50 Hz PWM frame with a 1 us timer tick.  These pins are
+ * not used by the existing motor, encoder, USART or BLE wiring.
+ */
+#ifndef SERVO_H
+#define SERVO_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#define SERVO_COUNT             3U
+#define SERVO_ANGLE_MAX         270
+
+typedef enum {
+    SERVO_GIMBAL = 0,
+    SERVO_STAGE = 1,
+    SERVO_GRIPPER = 2
+} servo_id_t;
+
+typedef struct {
+    uint16_t min_us, max_us, center_us;
+} servo_limits_t;
+
+#define SERVO_DEFAULT_LIMITS {500U, 2500U, 1500U}
+#define SERVO_BOOT_RELEASE (-1)
+bool servo_limits_valid(const servo_limits_t *limits);
+void servo_init(void);
+void servo_center(uint8_t idx);
+void servo_release(uint8_t idx);
+
+/** Set an open-loop angle, clamped to 0..270 degrees. */
+void servo_set_angle(uint8_t idx, int16_t angle_deg);
+
+/** Set a raw pulse width in microseconds, clamped to the channel limits. */
+void servo_set_pulse_us(uint8_t idx, uint16_t pulse_us);
+
+/** Set the per-channel safe pulse range and centre point. */
+bool servo_configure(uint8_t idx, uint16_t min_us, uint16_t max_us,
+                     uint16_t center_us);
+
+int16_t servo_get_angle(uint8_t idx);
+uint16_t servo_get_pulse_us(uint8_t idx);
+bool servo_is_released(uint8_t idx);
+
+#endif /* SERVO_H */

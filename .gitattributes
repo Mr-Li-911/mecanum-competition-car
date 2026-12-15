@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.bat text eol=crlf
+**/cmsis/core/** linguist-vendored
+**/cmsis/device/** linguist-vendored
+**/vendor/** linguist-vendored
+**/components/quirc/** linguist-vendored

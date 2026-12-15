@@ -1,0 +1,22 @@
+name: 软件问题或改进
+description: 反馈编译、协议、脚本问题，或讨论新功能
+title: "[开发] "
+body:
+  - type: input
+    id: scope
+    attributes:
+      label: 涉及的目录、模块或协议
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: 现状和期望
+      description: 标注版本及复现步骤。涉及日志时请去掉个人信息和设备地址。
+    validations:
+      required: true
+  - type: textarea
+    id: test
+    attributes:
+      label: 验收条件与建议的测试方法
+      description: 哪些能用离线测试验证，哪些需要现场确认？
