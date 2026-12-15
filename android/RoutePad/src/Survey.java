@@ -4,7 +4,6 @@ package org.mecanum.routepad;
 final class Survey {
     interface Port {
         boolean send(String command);
-        void log(Protocol.State state);
         void log(Protocol.Leg leg);
         void ended(String reason);
     }
@@ -12,7 +11,7 @@ final class Survey {
     private long seen,written,deadline;
     private int key,seq,legs;
     private char held='S';
-    private boolean releasePending,waiting;
+    private boolean releasePending,waiting,zeroRequested;
     private String stop,request;
     Protocol.State state;
     int gear=1;
@@ -20,18 +19,19 @@ final class Survey {
     Survey(Port port){this.port=port;}
     boolean running(){return key!=0;}
     boolean holding(){return held!='S';}
-    boolean busy(){return request!=null||stop!=null||running();}
+    boolean busy(){return request!=null||stop!=null||running()||zeroRequested;}
     boolean fresh(long now){return state!=null && now-seen<(running()?330:1400);}
     boolean neutral(){return running() && !holding() && !releasePending && !waiting &&
-        request==null && state.mode.equals("REC") && state.legs==legs && state.quietMs>=260;}
+        request==null && state.mode.equals("REC") && state.legs==legs;}
     boolean canStart(long now){
-        return !busy() && fresh(now) && state.ready && !state.recording() && state.quietMs>=300;
+        return !busy() && fresh(now) && !state.recording();
     }
     private void reset(){
         state=null;
         held='S';
         key=seq=legs=0;
         waiting=releasePending=false;
+        zeroRequested=false;
         request=null;
         written=-1000;
     }
@@ -56,6 +56,11 @@ final class Survey {
         request=cmd;
         deadline=now+(cmd.matches("~[012]")?4500:900);
         written=now;
+        return true;
+    }
+    boolean requestZero(long now) {
+        if(busy()||!fresh(now)||state==null||state.recording()) return false;
+        zeroRequested=true;
         return true;
     }
     boolean press(char dir,long now){
@@ -87,6 +92,10 @@ final class Survey {
             if(now>deadline) halt(now,"等待主控超时",false);
             return;
         }
+        if(zeroRequested) {
+            if(port.send("zero")) {zeroRequested=false;written=now;}
+            return;
+        }
         if(!running()){
             if(now-written>=550 && port.send("~?")) written=now;
             return;
@@ -107,7 +116,7 @@ final class Survey {
     void accept(Protocol.State s,long now) {
         if(stop!=null) return;
         if("~A".equals(request)) {
-            if(s.mode.equals("REC") && s.sequence==0 && s.legs==0 && s.ready) {
+            if(s.mode.equals("REC") && s.sequence==0 && s.legs==0) {
                 key=s.session;
                 seq=legs=0;
                 written=now-120;
@@ -121,14 +130,12 @@ final class Survey {
         state=s;
         seen=now;
         if(!running()) return;
-        if(!s.ready || s.session!=key || !s.recording()){
+        if(s.session!=key || !s.recording()){
             boolean done="~E".equals(request)&&s.mode.equals("END")&&s.session==key&&s.legs==legs;
-            port.log(s);
             reset();
             port.ended(done?"记录完成":"已中止 · "+s.result);
             return;
         }
         if(!releasePending && waiting && s.mode.equals("REC") && s.sequence==seq && s.legs==legs) waiting=false;
-        port.log(s);
     }
 }

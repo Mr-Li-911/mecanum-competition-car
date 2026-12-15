@@ -1,25 +1,8 @@
-/**
- * console.c -- 麦克纳姆轮底盘调试控制台（USART1 PA9/PA10，115200）
- *
- * 命令（大写 = 运动预设，小写 = 参数命令）：
- *   F / B              前进 / 后退（用当前设定速度）
- *   L / R              左平移 / 右平移
- *   Q / E              左转 / 右转
- *   S                  停止
- *   v <vx> <vy> <w>    速度向量（各 -1000~1000）
- *   r <speed>          设定运动速度 1~1000
- *   m <ch> <duty>      单轮直调（ch=1~4，调试用）
- *   a <d1> <d2> <d3> <d4>  四轮直调（调试用）
- *   e                  查看编码器
- *   z                  编码器清零
- *   i <ch>             反转某轮方向（校准用）
- *   t                  状态
- *   ?  / h             帮助
- */
-#include <string.h>
+/* 串口/蓝牙命令适配层：只保留比赛控制、标定和现场配置入口。 */
 #include <ctype.h>
-#include <stdlib.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "board_config.h"
 #include "uart.h"
@@ -37,665 +20,478 @@
 #include "servo.h"
 #include "k230.h"
 #include "competition.h"
-#include "trial.h"
 #include "console.h"
 
-static char s_line[CONSOLE_LINE_MAX];
-static uint8_t s_line_len;
-static bool s_overflow;
-static uint32_t s_drops;
+static char line_buffer[CONSOLE_LINE_MAX];
+static uint8_t line_length;
+static bool line_overflow;
+static uint32_t previous_drops;
+static uint32_t default_dwell_ms = 2000U;
 
-/* 当前运动速度设定（1~1000） */
-static int16_t s_speed = 100;   /* 运动速度（RPM） */
+static void echo(const char *text) { uart_write_str(CONSOLE_UART, text); }
 
-/* ============================================================================
- * 工具
- * ==========================================================================*/
-static void echo(const char *s)
+static bool parse_long(const char *text, long minimum, long maximum, long *out)
 {
-    uart_write_str(CONSOLE_UART, s);
-}
-
-static bool parse_long(const char *s, long min, long max, long *out)
-{
-    if (s == NULL || *s == '\0') {
+    if (text == NULL || *text == '\0') {
         return false;
     }
     char *end = NULL;
-    long v = strtol(s, &end, 10);
-    if (end == s || *end != '\0') {
+    const long value = strtol(text, &end, 10);
+    if (end == text || *end != '\0' || value < minimum || value > maximum) {
         return false;
     }
-    if (v < min || v > max) {
-        return false;
-    }
-    *out = v;
+    *out = value;
     return true;
 }
 
-/** 判断是否以 word 开头且其后是空白或结束 */
-static bool match_word(const char *s, const char *word)
+static const char *next_token(char **cursor)
 {
-    size_t n = strlen(word);
-    if (strncmp(s, word, n) != 0) {
-        return false;
+    char *p = *cursor;
+    while (*p == ' ' || *p == '\t') {
+        p++;
     }
-    return (s[n] == '\0' || s[n] == ' ' || s[n] == '\t');
-}
-
-static const char *next_token(char **p)
-{
-    char *s = *p;
-    while (*s == ' ' || *s == '\t') {
-        s++;
-    }
-    if (*s == '\0') {
-        *p = s;
+    if (*p == '\0') {
+        *cursor = p;
         return NULL;
     }
-    char *start = s;
-    while (*s != '\0' && *s != ' ' && *s != '\t') {
-        s++;
+    char *token = p;
+    while (*p != '\0' && *p != ' ' && *p != '\t') {
+        p++;
     }
-    if (*s != '\0') {
-        *s = '\0';
-        s++;
+    if (*p != '\0') {
+        *p++ = '\0';
     }
-    *p = s;
-    return start;
+    *cursor = p;
+    return token;
 }
 
-/* ============================================================================
- * 帮助 / 状态
- * ==========================================================================*/
-void console_print_help(void)
-{
-    echo("\r\n=== 麦克纳姆轮底盘控制台 ===\r\n");
-    echo("  trial [ping | X mm | Y mm | T deg]  跑图单段，450ms 无心跳停，S 急停\r\n");
-    echo("  J <1..3> <0..270>  1云台 2载物台 3夹爪；J S 查看状态\r\n");
-    echo("  J C [ch] / J R [ch]  回中 / 释放；J U <ch> <us> 直接给脉宽\r\n");
-    echo("  J M <ch> <us> <ms>  已输出通道本地 50Hz 平滑斜坡（20..60000ms）\r\n");
-    echo("  J P <ch> <min> <max> <center>  标定脉宽；J B <-1..270> 云台启动角，-1释放\r\n");
-    echo("  k230 [TRA1|TRA2|TRA3|YOLO|STOP]  查看或测试视觉接口\r\n");
-    echo("  qr [scan|plan]  查看任务码、通知 ESP32 扫码、预览取放顺序\r\n");
-    echo("  prof [G_RPM path_RPM accel decel Kp100]   RPM, RPM/s, 1/s x100\r\n");
-    echo("  imu / ~0 / ~1 / ~2   原始值 / 水平 / 车头垫高 / 放平复测\r\n");
-    echo("  step [info | limit mA | move pulses rpm | stop | reset]   X42S\r\n");
-    echo("  F / R / B / L    前进/右/后/左（按键坐标，已旋转90°）\r\n");
-    echo("  G <f|b|l|r> <mm> 定距移动（车体系）\r\n");
-    echo("      G l=前进(+x)  G r=后退(-x)  G b=左移(+y)  G f=右移(-y)\r\n");
-    echo("  T <deg>          定角度转向 例: T 90 / T -90\r\n");
-    echo("  cal [kx ky kw]   查看/设置速度规划换算系数\r\n");
-    echo("  goto <x> <y> [d] 走到绝对坐标（mm / 度）\r\n");
-    echo("  pose / zero      查看位姿 / 设当前位置为原点\r\n");
-    echo("  pt <x> <y> [d]   路径加点（最多16）\r\n");
-    echo("  plist / pclear   查看路径 / 清空路径\r\n");
-    echo("  prun / pstop     执行路径 / 停止\r\n");
-    echo("  dwell [ms]       查看/设置段间停留（默认2000）\r\n");
-    echo("  auto <0|1>       上电自动跑路径\r\n");
-    echo("  loop <0|1>       跑完循环重复\r\n");
-    echo("  save             把标定+路径写入 Flash\r\n");
-    echo("  restore          恢复出厂默认\r\n");
-    echo("  Q / E            左转 / 右转\r\n");
-    echo("  S                停止\r\n");
-    echo("  v <vx> <vy> <w>  速度向量 (-1000~1000)\r\n");
-    log_printf("  r <speed>        设定速度 1~1000（当前 %d）\r\n", (int)s_speed);
-    echo("  m <ch> <duty>    单轮直调 ch=1~4（调试）\r\n");
-    echo("  a <d1> <d2> <d3> <d4>   四轮直调\r\n");
-    echo("  w <r1> <r2> <r3> <r4>   直接设四轮目标转速（RPM，闭环）\r\n");
-    echo("  c                开关闭环（当前 ");
-    echo(speed_ctrl_is_enabled() ? "开" : "关");
-    echo("）\r\n");
-    echo("  k <kp> <ki>      设置 PI 增益（x100，默认 400 / 50）\r\n");
-    echo("  e / z            看编码器 / 清零\r\n");
-    echo("  i <ch>           反转某轮（校准方向）\r\n");
-    echo("  sx/sy/sw +1|-1  调轴符号（前后/平移/转向）\r\n");
-    echo("  t                状态\r\n");
-    echo("  轮子: 1=左前 2=右前 3=右后 4=左后\r\n");
-    echo("===========================\r\n> ");
-}
+static bool no_more_tokens(char **cursor) { return next_token(cursor) == NULL; }
 
-static void cmd_status(void)
+static bool stationary(void)
 {
-    int16_t vx = 0, vy = 0, w = 0;
-    chassis_get_velocity(&vx, &vy, &w);
-    log_printf("[底盘] 速度=%d  vx=%d vy=%d w=%d\r\n", (int)s_speed, (int)vx, (int)vy, (int)w);
-    int32_t kp = 0, ki = 0;
-    speed_ctrl_get_gains(&kp, &ki);
-    int32_t mx = 0, my = 0, md10 = 0;
-    nav_get_pose(&mx, &my, &md10);
-    log_printf("[位姿] X=%ld mm  Y=%ld mm  航向=%ld.%ld 度\r\n",
-               (long)mx, (long)my, (long)(md10 / 10),
-               (long)((md10 < 0 ? -md10 : md10) % 10));
-    int sx = 1, sy = 1, sw = 1;
-    chassis_get_axis_signs(&sx, &sy, &sw);
-    log_printf("[闭环] %s  Kp=%ld.%02ld Ki=%ld.%02ld   轴符号 SX=%+d SY=%+d SW=%+d\r\n",
-               speed_ctrl_is_enabled() ? "开" : "关",
-               (long)(kp / 100), (long)(kp % 100),
-               (long)(ki / 100), (long)(ki % 100),
-               sx, sy, sw);
-    echo("  轮子  目标RPM  实际RPM  占空比   计数\r\n");
-    for (uint8_t i = 0U; i < MOTOR_COUNT; i++) {
-        const speed_ctrl_t *c = speed_ctrl_get(i);
-        log_printf("   %u    %6ld   %6ld   %6d  %8ld\r\n",
-                   (unsigned)(i + 1U),
-                   (long)(c ? c->target : 0),
-                   (long)encoder_get_rpm(i),
-                   (int)(c ? c->duty : 0),
-                   (long)encoder_get_count(i));
+    if (nav_busy() || motion_busy() || stepper_busy()) {
+        return false;
     }
-}
-
-static void cmd_speed_view(void)
-{
-    for (uint8_t i = 0U; i < MOTOR_COUNT; i++) {
-        log_printf("[电机%u] duty=%ld  rpm=%ld  count=%ld\r\n",
-                   (unsigned)(i + 1U),
-                   (long)motor_get_duty(i),
-                   (long)encoder_get_rpm(i),
-                   (long)encoder_get_count(i));
-    }
-}
-
-/* ============================================================================
- * 命令实现
- * ==========================================================================*/
-static void cmd_velocity(char *args)
-{
-    char *p = args;
-    long vx = 0, vy = 0, w = 0;
-    if (!parse_long(next_token(&p), -MOTOR_DUTY_MAX, MOTOR_DUTY_MAX, &vx) ||
-        !parse_long(next_token(&p), -MOTOR_DUTY_MAX, MOTOR_DUTY_MAX, &vy) ||
-        !parse_long(next_token(&p), -MOTOR_DUTY_MAX, MOTOR_DUTY_MAX, &w)) {
-        echo("[错误] 用法: v <vx> <vy> <w>，各 -1000~1000\r\n");
-        return;
-    }
-    chassis_set_velocity((int16_t)vx, (int16_t)vy, (int16_t)w);
-    log_printf("[底盘] vx=%ld vy=%ld w=%ld\r\n", vx, vy, w);
-}
-
-static void cmd_motor(char *args)
-{
-    char *p = args;
-    long ch = 0, duty = 0;
-    if (!parse_long(next_token(&p), 1, (long)MOTOR_COUNT, &ch) ||
-        !parse_long(next_token(&p), -MOTOR_DUTY_MAX, MOTOR_DUTY_MAX, &duty)) {
-        echo("[错误] 用法: m <ch 1-4> <duty -1000~1000>\r\n");
-        return;
-    }
-    motor_set_duty((uint8_t)(ch - 1), (int16_t)duty);
-    log_printf("[电机%ld] duty=%ld\r\n", ch, (long)motor_get_duty((uint8_t)(ch - 1)));
-}
-
-static void cmd_all(char *args)
-{
-    char *p = args;
-    long d[4] = {0, 0, 0, 0};
-    for (uint8_t i = 0U; i < 4U; i++) {
-        if (!parse_long(next_token(&p), -MOTOR_DUTY_MAX, MOTOR_DUTY_MAX, &d[i])) {
-            echo("[错误] 用法: a <d1> <d2> <d3> <d4>\r\n");
-            return;
+    for (int channel = 0; channel < 4; channel++) {
+        if (speed_ctrl_get(channel)->target || motor_get_duty(channel) ||
+            abs(encoder_get_rpm(channel)) > 2) {
+            return false;
         }
     }
-    for (uint8_t i = 0U; i < 4U; i++) {
-        motor_set_duty(i, (int16_t)d[i]);
-    }
-    log_printf("[电机] 1=%ld 2=%ld 3=%ld 4=%ld\r\n",
-               (long)motor_get_duty(0), (long)motor_get_duty(1),
-               (long)motor_get_duty(2), (long)motor_get_duty(3));
+    return true;
 }
 
-static void cmd_set_speed(char *args)
+static bool motion_ready(void)
 {
-    char *p = args;
-    long spd = 0;
-    if (!parse_long(next_token(&p), 1, 300, &spd)) {
-        echo("[错误] 用法: r <rpm 1-300>\r\n");
-        return;
+    if (!imu_ok()) {
+        echo("[IMU] 姿态未就绪\r\n");
+        return false;
     }
-    s_speed = (int16_t)spd;
-    log_printf("[底盘] 速度设定为 %ld\r\n", spd);
+    if (!stationary() || imu_data()->quiet_ms < 260U) {
+        echo("[IMU] 请先停车并停稳\r\n");
+        return false;
+    }
+    if (!speed_ctrl_is_enabled()) {
+        speed_ctrl_enable(true);
+    }
+    return true;
 }
 
-static void cmd_go(char *args)
+static void help(char *args)
 {
-    char *p = args;
-    char *dir = (char *)next_token(&p);
-    long mm = 0;
-    if (dir == NULL || dir[1] != '\0' ||
-        !parse_long(next_token(&p), 1, 20000, &mm)) {
-        echo("[错误] 用法: G <f|b|l|r> <mm>  例: G f 3000\r\n");
-        return;
-    }
-    /* 方向按操作者坐标系（与按键映射一致）：
-     *   操作者前方 = 车体右移   操作者右方 = 车体后退
-     *   操作者后方 = 车体左移   操作者左方 = 车体前进 */
-    switch (dir[0]) {
-    case 'f': case 'F': motion_move(0, -(int32_t)mm); break;
-    case 'b': case 'B': motion_move(0, (int32_t)mm);  break;
-    case 'l': case 'L': motion_move((int32_t)mm, 0);  break;
-    case 'r': case 'R': motion_move(-(int32_t)mm, 0); break;
-    default:
-        echo("[错误] 方向只能是 f/b/l/r\r\n");
-        return;
-    }
-    log_printf("[里程] 开始移动 %c %ldmm\r\n", dir[0], mm);
+    (void)args;
+    echo("\r\n=== 工训搬运小车 ===\r\n");
+    echo(" S 急停 | t 状态 | pose/zero 位姿 | imu/imuinit IMU\r\n");
+    echo(" ~0/~1/~2 水平/抬头/放平标定 | ~A/~E 开始/结束测线（RoutePad 自动发送）\r\n");
+    echo(" G <f|b|l|r> <mm> 定距 | T <deg> 定角\r\n");
+    echo(" goto <x> <y> [deg] | pt <x> <y> [deg] [dwell] | plist/pclear\r\n");
+    echo(" prun/pstop 路径执行/停止 | dwell [ms] 默认停留\r\n");
+    echo(" cal [kx ky kw] | prof [G path accel decel kp] | k <kp> <ki>\r\n");
+    echo(" auto <0|1> | loop <0|1> | save/restore 配置\r\n");
+    echo(" J <1..3> <0..270> | J S/C/R/U/M/P/B 舵机控制与标定\r\n");
+    echo(" step [info|limit mA|move pulses rpm|stop|reset] X42S\r\n");
+    echo(" qr [scan|plan] 任务码 | k230 [STOP|YOLO|TRA1..3] 视觉\r\n");
+    echo(" ?/h 帮助\r\n> ");
 }
 
-static void cmd_turn_deg(char *args)
+static void status(char *args)
 {
-    char *p = args;
-    long deg = 0;
-    if (!parse_long(next_token(&p), -360, 360, &deg) || deg == 0) {
-        echo("[错误] 用法: T <deg>  例: T 90 / T -90\r\n");
-        return;
+    (void)args;
+    int16_t vx = 0, vy = 0, w = 0;
+    chassis_get_velocity(&vx, &vy, &w);
+    log_printf("[底盘] vx=%d vy=%d w=%d\r\n", (int)vx, (int)vy, (int)w);
+    int32_t kp = 0, ki = 0;
+    speed_ctrl_get_gains(&kp, &ki);
+    log_printf("[闭环] %s  Kp=%ld.%02ld Ki=%ld.%02ld\r\n",
+               speed_ctrl_is_enabled() ? "开" : "关",
+               (long)(kp / 100), (long)(kp % 100),
+               (long)(ki / 100), (long)(ki % 100));
+    echo("  轮子  目标RPM  实际RPM  占空比   计数\r\n");
+    for (uint8_t i = 0; i < MOTOR_COUNT; i++) {
+        const speed_ctrl_t *control = speed_ctrl_get(i);
+        log_printf("   %u    %6ld   %6ld   %6d  %8ld\r\n", (unsigned)(i + 1U),
+                   (long)(control ? control->target : 0), (long)encoder_get_rpm(i),
+                   control ? control->duty : 0, (long)encoder_get_count(i));
     }
-    motion_turn((int32_t)deg);
-    log_printf("[里程] 开始转向 %ld 度\r\n", deg);
 }
 
-static void cmd_cal(char *args)
+static void imu_status(char *args)
 {
-    char *p = args;
-    char *a1 = (char *)next_token(&p);
-    if (a1 == NULL) {
+    (void)args;
+    int16_t raw[6];
+    if (!imu_sample(raw)) {
+        echo("[IMU] 读取失败\r\n");
+        return;
+    }
+    const inertial_t *state = imu_data();
+    const mounting_t *mount = imu_mount();
+    log_printf("[IMU] ready=%u a=%d,%d,%d g=%d,%d,%d yaw=%ld up=%d,%d,%d\r\n",
+               (unsigned)imu_ok(), raw[0], raw[1], raw[2], raw[3], raw[4], raw[5],
+               (long)imu_yaw_cd(), (int)(1000.0f * state->up[0]),
+               (int)(1000.0f * state->up[1]), (int)(1000.0f * state->up[2]));
+    if (mount) {
+        log_printf("[IMU] fwd=%d,%d,%d\r\n", (int)(1000.0f * mount->forward[0]),
+                   (int)(1000.0f * mount->forward[1]), (int)(1000.0f * mount->forward[2]));
+    }
+}
+
+static void imu_reinit(char *args)
+{
+    (void)args;
+    echo("[IMU] 重新初始化 ...\r\n");
+    if (!imu_init()) {
+        echo("[IMU] 初始化失败\r\n");
+    } else if (imu_restore_saved()) {
+        teach_mark_restored();
+        echo("[IMU] 已恢复保存的标定\r\n");
+    } else {
+        echo("[IMU] 尚无有效标定，请执行 ~0 ~1 ~2\r\n");
+    }
+}
+
+static void pose(char *args)
+{
+    (void)args;
+    int32_t x = 0, y = 0, heading = 0, error = 0, angle_error = 0;
+    nav_get_pose(&x, &y, &heading);
+    nav_get_last_error(&error, &angle_error);
+    const char *mode = "空闲";
+    if (nav_mode() == NAV_GOTO) mode = "走向目标";
+    else if (nav_mode() == NAV_TURN) mode = "纠正航向";
+    else if (nav_mode() == NAV_PATH) mode = "执行路径";
+    log_printf("[位姿] X=%ld Y=%ld 航向=%ld.%ld\r\n", (long)x, (long)y,
+               (long)(heading / 10), (long)((heading < 0 ? -heading : heading) % 10));
+    log_printf("[导航] %s 上次误差=%ldmm/%ld.%ld度 进度=%u/%u\r\n", mode,
+               (long)error, (long)(angle_error / 10),
+               (long)((angle_error < 0 ? -angle_error : angle_error) % 10),
+               (unsigned)nav_path_completed(), (unsigned)nav_path_len());
+}
+
+static void zero_pose(char *args)
+{
+    (void)args;
+    nav_zero();
+    echo("[导航] 当前位置已设为原点\r\n");
+}
+
+static void calibration(char *args)
+{
+    char *cursor = args;
+    const char *kx_arg = next_token(&cursor);
+    if (kx_arg == NULL) {
         int32_t kx = 0, ky = 0, kw = 0;
         motion_get_cal(&kx, &ky, &kw);
-        int32_t mx = 0, my = 0, md = 0;
-        motion_get_odom(&mx, &my, &md);
         log_printf("[标定] KX=%ld KY=%ld KW=%ld（x1000）\r\n", (long)kx, (long)ky, (long)kw);
-        log_printf("[里程] 累计 x=%ldmm y=%ldmm 角度=%ld度 IMU=%ld\r\n",
-                   (long)mx, (long)my, (long)md, (long)imu_ok());
         return;
     }
     long kx = 0, ky = 0, kw = 0;
-    /* 注意：不能写 p = a1 再把 p 交给 next_token，
-     * 因为 a1 尾部已被写成 '\0'，next_token 会认为字符串结束。
-     * 直接解析 a1，之后继续用 p 取后续 token。 */
-    if (!parse_long(a1, 1, 100000, &kx)) {
-        echo("[错误] 用法: cal <kx> <ky> <kw>（x1000）\r\n");
-        return;
-    }
-    char *a2 = (char *)next_token(&p);
-    char *a3 = (char *)next_token(&p);
-    if (a2 == NULL || a3 == NULL ||
-        !parse_long(a2, 1, 100000, &ky) || !parse_long(a3, 1, 100000, &kw)) {
-        echo("[错误] 用法: cal <kx> <ky> <kw>\r\n");
+    if (!parse_long(kx_arg, 1, 100000, &kx) ||
+        !parse_long(next_token(&cursor), 1, 100000, &ky) ||
+        !parse_long(next_token(&cursor), 1, 100000, &kw) || !no_more_tokens(&cursor)) {
+        echo("[错误] cal <kx> <ky> <kw>\r\n");
         return;
     }
     motion_set_cal((int32_t)kx, (int32_t)ky, (int32_t)kw);
     log_printf("[标定] 已设为 KX=%ld KY=%ld KW=%ld\r\n", kx, ky, kw);
 }
 
-/* ---------------- 配置保存 ---------------- */
-static void cmd_save(void)
+static void save_config(char *args)
 {
-    cfg_t *c = config_get();
-
-    c->profile = profile_config;
-    speed_ctrl_get_gains(&c->wheel_kp100, &c->wheel_ki100);
-    motion_get_cal(&c->kx, &c->ky, &c->kw);
-
-    uint8_t n = nav_path_len();
-    if (n > CFG_MAX_POINTS) { n = CFG_MAX_POINTS; }
-    c->path_len = n;
-    for (uint8_t i = 0U; i < n; i++) {
-        uint32_t dw = 0U;
-        nav_path_get(i, &c->pts[i].x_mm, &c->pts[i].y_mm, &c->pts[i].deg10, &dw);
-        c->pts[i].dwell_ms = (int32_t)dw;
+    (void)args;
+    if (!stationary()) {
+        echo("[错误] 请先停车并停稳\r\n");
+        return;
     }
-
+    cfg_t *config = config_get();
+    config->profile = profile_config;
+    speed_ctrl_get_gains(&config->wheel_kp100, &config->wheel_ki100);
+    motion_get_cal(&config->kx, &config->ky, &config->kw);
+    config->path_len = nav_path_len();
+    for (uint8_t i = 0; i < config->path_len; i++) {
+        uint32_t dwell = 0U;
+        nav_path_get(i, &config->pts[i].x_mm, &config->pts[i].y_mm,
+                     &config->pts[i].deg10, &dwell);
+        config->pts[i].dwell_ms = (int32_t)dwell;
+    }
     if (config_save()) {
-        log_printf("[Flash] 已保存：KX=%ld KY=%ld KW=%ld  路径 %u 点  自动跑=%s 循环=%s\r\n",
-                   (long)c->kx, (long)c->ky, (long)c->kw, (unsigned)n,
-                   c->auto_run ? "开" : "关", c->loop_run ? "开" : "关");
+        log_printf("[Flash] 已保存：路径 %u 点\r\n", (unsigned)config->path_len);
     } else {
         echo("[Flash] 保存失败\r\n");
     }
 }
 
-static void cmd_auto(char *args)
+static void read_or_set_flag(char *args, uint8_t *flag, const char *label)
 {
-    char *p = args;
-    long v = -1;
-    cfg_t *c = config_get();
-    if (parse_long((char *)next_token(&p), 0, 1, &v)) {
-        c->auto_run = (uint8_t)v;
-        log_printf("[配置] 上电自动跑 = %s（记得 save）\r\n", v ? "开" : "关");
+    char *cursor = args;
+    const char *value_arg = next_token(&cursor);
+    long value = -1;
+    if (value_arg != NULL && parse_long(value_arg, 0, 1, &value) && no_more_tokens(&cursor)) {
+        *flag = (uint8_t)value;
+        log_printf("[配置] %s=%s（save 后持久化）\r\n", label, value ? "开" : "关");
     } else {
-        log_printf("[配置] 上电自动跑 = %s\r\n", c->auto_run ? "开" : "关");
+        log_printf("[配置] %s=%s\r\n", label, *flag ? "开" : "关");
     }
 }
 
-static void cmd_loop(char *args)
+static void auto_run(char *args)
 {
-    char *p = args;
-    long v = -1;
-    cfg_t *c = config_get();
-    if (parse_long((char *)next_token(&p), 0, 1, &v)) {
-        c->loop_run = (uint8_t)v;
-        log_printf("[配置] 循环运行 = %s（记得 save）\r\n", v ? "开" : "关");
-    } else {
-        log_printf("[配置] 循环运行 = %s\r\n", c->loop_run ? "开" : "关");
-    }
+    read_or_set_flag(args, &config_get()->auto_run, "上电自跑");
 }
 
-static void cmd_restore(void)
+static void loop_run(char *args)
 {
+    read_or_set_flag(args, &config_get()->loop_run, "循环运行");
+}
+
+static void reset_config(char *args)
+{
+    (void)args;
+    if (!stationary()) {
+        echo("[错误] 请先停车并停稳\r\n");
+        return;
+    }
     for (unsigned i = 0; i < SERVO_COUNT; i++) servo_release(i);
     config_reset_default();
-    cfg_t *c = config_get();
-    motion_set_cal(c->kx, c->ky, c->kw);
-    profile_config = c->profile;
-    speed_ctrl_set_gains(c->wheel_kp100, c->wheel_ki100);
+    cfg_t *config = config_get();
+    motion_set_cal(config->kx, config->ky, config->kw);
+    profile_config = config->profile;
+    speed_ctrl_set_gains(config->wheel_kp100, config->wheel_ki100);
     imu_init();
     nav_clear_path();
-    echo("[配置] 已恢复默认（路径清空，自动跑关闭）\r\n");
+    echo("[配置] RAM 已恢复默认；保存后生效\r\n");
 }
 
-/* ---------------- 绝对坐标导航 ---------------- */
-static void cmd_goto(char *args)
+static void set_dwell(char *args)
 {
-    char *p = args;
-    long x = 0, y = 0, d = 0;
-    int32_t cx = 0, cy = 0, cd = 0;
-    nav_get_pose(&cx, &cy, &cd);
-
-    if (!parse_long(next_token(&p), -20000, 20000, &x) ||
-        !parse_long(next_token(&p), -20000, 20000, &y)) {
-        echo("[错误] 用法: goto <x_mm> <y_mm> [<deg>]\r\n");
-        return;
-    }
-    char *pt = (char *)next_token(&p);
-    bool use_deg = false;
-    if (pt != NULL && parse_long(pt, -360, 360, &d)) {
-        use_deg = true;
-    }
-    if (!nav_goto((int32_t)x, (int32_t)y, use_deg, (int32_t)(d * 10))) {
-        echo("[错误] 正在执行别的动作，先发 ps 停止\r\n");
-        return;
-    }
-    log_printf("[导航] 目标 (%ld, %ld) mm%s\r\n", x, y, use_deg ? " + 转向" : "");
-    if (use_deg) {
-        log_printf("[导航] 目标航向 %ld 度\r\n", d);
-    }
-    log_printf("[导航] 当前位姿 (%ld, %ld) mm  %ld.%ld 度\r\n",
-               (long)cx, (long)cy, (long)(cd / 10),
-               (long)((cd < 0 ? -cd : cd) % 10));
-}
-
-/* ---------------- IMU ---------------- */
-static void cmd_motion_state(void)
-{
-    int32_t bvx = 0, bvy = 0;
-    motion_get_body_speed(&bvx, &bvy);
-    log_printf("[MOTION] kind=%ld  target=%ld  done=%ld\r\n",
-               (long)g_motion_kind, (long)g_motion_target, (long)g_motion_done);
-    if (g_motion_kind == MOTION_TURN) {
-        log_printf("[MOTION] 转角单位=0.1度 角源=%s 输出=%ldRPM 超时=%d\r\n",
-                   g_motion_using_imu ? "IMU" : "INVALID", (long)g_motion_spd, g_motion_turn_timeout);
+    char *cursor = args;
+    const char *value_arg = next_token(&cursor);
+    long value = 0;
+    if (value_arg == NULL) {
+        log_printf("[路径] 默认停留 %lu ms\r\n", (unsigned long)default_dwell_ms);
+    } else if (parse_long(value_arg, 0, 10000, &value) && no_more_tokens(&cursor)) {
+        default_dwell_ms = (uint32_t)value;
+        log_printf("[路径] 默认停留设为 %ld ms\r\n", value);
     } else {
-        log_printf("[MOTION] 剩余=%ldmm  速度沿目标=%ldmm/s  输出=%ldRPM  停滞=%d\r\n",
-                   (long)g_motion_remain_mm, (long)g_motion_valong, (long)g_motion_spd,
-                   g_motion_move_stalled);
-    }
-    log_printf("[MOTION] 车体系速度 vx=%ld vy=%ld mm/s  busy=%d\r\n",
-               (long)bvx, (long)bvy, motion_busy() ? 1 : 0);
-}
-
-static void cmd_i2cscan(void)
-{
-    uint8_t found[16];
-    echo("[I2C] 扫描 PB10/PB11 (I2C2) 0x08~0x77 ...\r\n");
-    int n = imu_i2c_scan(found, 16);
-    if (n == 0) {
-        echo("[I2C] 没有设备应答\r\n");
-        int e = imu_i2c_last_error();
-        log_printf("[I2C] 最后错误码 = %d  (1=起始超时 2=地址NACK)\r\n", e);
-        echo("[I2C] 尝试总线恢复后重扫 ...\r\n");
-        imu_i2c_recover();
-        n = imu_i2c_scan(found, 16);
-        if (n == 0) {
-            echo("[I2C] 恢复后仍无应答\r\n");
-            return;
-        }
-    }
-    log_printf("[I2C] 找到 %d 个设备：\r\n", n);
-    for (int i = 0; i < n && i < 16; i++) {
-        log_printf("      0x%02X\r\n", (unsigned)found[i]);
-    }
-    echo("      （MPU-6050 正常应为 0x68，AD0 接高为 0x69）\r\n");
-}
-
-static void cmd_imuinit(void)
-{
-    echo("[IMU] 重新初始化 ...\r\n");
-    if (imu_init()) {
-        echo("[IMU] 初始化成功\r\n");
-    } else {
-        int who = imu_whoami();
-        if (who >= 0) {
-            log_printf("[IMU] WHO_AM_I = 0x%02X（不在支持列表，但总线通）\r\n", (unsigned)who);
-        } else {
-            log_printf("[IMU] WHO_AM_I 读取失败，I2C 错误码 = %d\r\n", imu_i2c_last_error());
-        }
+        echo("[错误] dwell [0..10000 ms]\r\n");
     }
 }
 
-static void cmd_imu(void)
+static void go_distance(char *args)
 {
-    int16_t a[6];
-    if(!imu_sample(a)) { echo("[IMU] read failed\r\n"); return; }
-    const inertial_t *v=imu_data();
-    log_printf("[IMU] id=%d ready=%u ax=%d ay=%d az=%d gx=%d gy=%d gz=%d yaw_cd=%ld up1000=%d,%d,%d\r\n",
-        imu_whoami(),(unsigned)imu_ok(),a[0],a[1],a[2],a[3],a[4],a[5],(long)imu_yaw_cd(),
-        (int)(v->up[0]*1000),(int)(v->up[1]*1000),(int)(v->up[2]*1000));
-}
-
-static void cmd_pose(void)
-{
-    int32_t x = 0, y = 0, d = 0;
-    nav_get_pose(&x, &y, &d);
-
-    int32_t ex = 0, ed = 0;
-    nav_get_last_error(&ex, &ed);
-
-    const char *m = "空闲";
-    switch (nav_mode()) {
-    case NAV_GOTO: m = "走向目标"; break;
-    case NAV_TURN: m = "纠正航向"; break;
-    case NAV_PATH: m = "执行路径"; break;
-    default: break;
-    }
-
-    log_printf("[位姿] X=%ld mm  Y=%ld mm  航向=%ld.%ld 度\r\n",
-               (long)x, (long)y, (long)(d / 10),
-               (long)((d < 0 ? -d : d) % 10));
-    log_printf("[导航] %s  上次误差 %ld mm / %ld.%ld 度\r\n",
-               m, (long)ex, (long)(ed / 10),
-               (long)((ed < 0 ? -ed : ed) % 10));
-    log_printf("[路径进度] %u/%u\r\n", (unsigned)nav_path_completed(), (unsigned)nav_path_len());
-}
-
-static void cmd_path_add(char *args)
-{
-    char *p = args;
-    long x = 0, y = 0, d = 0;
-    if (!parse_long(next_token(&p), -20000, 20000, &x) ||
-        !parse_long(next_token(&p), -20000, 20000, &y)) {
-        echo("[错误] 用法: pt <x_mm> <y_mm> [<deg>]\r\n");
+    if (!motion_ready()) return;
+    char *cursor = args;
+    const char *direction = next_token(&cursor);
+    long millimetres = 0;
+    if (direction == NULL || direction[1] != '\0' ||
+        !parse_long(next_token(&cursor), 1, 20000, &millimetres)) {
+        echo("[错误] G <f|b|l|r> <mm>\r\n");
         return;
     }
-    char *pd = (char *)next_token(&p);
-    if (pd != NULL && !parse_long(pd, -360, 360, &d)) {
-        echo("[错误] 角度范围 -360~360\r\n");
-        return;
+    switch (direction[0]) {
+    case 'f': case 'F': motion_move(0, -(int32_t)millimetres); break;
+    case 'b': case 'B': motion_move(0, (int32_t)millimetres); break;
+    case 'l': case 'L': motion_move((int32_t)millimetres, 0); break;
+    case 'r': case 'R': motion_move(-(int32_t)millimetres, 0); break;
+    default: echo("[错误] 方向只能是 f/b/l/r\r\n"); return;
     }
-    long dw = 2000;
-    char *pw = (char *)next_token(&p);
-    if (pw != NULL && !parse_long(pw, 0, 10000, &dw)) {
-        echo("[错误] 停留 0~10000 ms\r\n");
-        return;
-    }
-    if (!nav_add_point((int32_t)x, (int32_t)y, (int32_t)(d * 10), (uint32_t)dw)) {
-        echo("[错误] 路径已满（最多 16 点）\r\n");
-        return;
-    }
-    log_printf("[路径] 第 %u 点: (%ld, %ld) mm %ld.%ld 度 停 %ldms\r\n",
-               (unsigned)nav_path_len(), x, y, (long)(d / 10),
-               (long)((d < 0 ? -d : d) % 10), dw);
+    log_printf("[里程] 开始移动 %c %ldmm\r\n", direction[0], millimetres);
 }
 
-static void cmd_path_list(void)
+static void turn_degrees(char *args)
 {
-    uint8_t n = nav_path_len();
-    if (n == 0U) {
+    if (!motion_ready()) return;
+    char *cursor = args;
+    long degrees = 0;
+    if (!parse_long(next_token(&cursor), -360, 360, &degrees) || degrees == 0) {
+        echo("[错误] T <deg>\r\n");
+        return;
+    }
+    motion_turn((int32_t)degrees);
+    log_printf("[里程] 开始转向 %ld 度\r\n", degrees);
+}
+
+static void go_to(char *args)
+{
+    if (!motion_ready()) return;
+    char *cursor = args;
+    long x = 0, y = 0, degrees = 0;
+    if (!parse_long(next_token(&cursor), -20000, 20000, &x) ||
+        !parse_long(next_token(&cursor), -20000, 20000, &y)) {
+        echo("[错误] goto <x_mm> <y_mm> [deg]\r\n");
+        return;
+    }
+    const char *angle_arg = next_token(&cursor);
+    const bool has_angle = angle_arg != NULL;
+    if (has_angle && (!parse_long(angle_arg, -360, 360, &degrees) || !no_more_tokens(&cursor))) {
+        echo("[错误] 角度范围 -360..360\r\n");
+        return;
+    }
+    if (!nav_goto((int32_t)x, (int32_t)y, has_angle, (int32_t)(degrees * 10))) {
+        echo("[错误] 动作进行中\r\n");
+        return;
+    }
+    log_printf("[导航] 目标 (%ld,%ld)mm%s", x, y, has_angle ? " + 转向" : "");
+    if (has_angle) log_printf(" %ld度", degrees);
+    echo("\r\n");
+}
+
+static void path_add(char *args)
+{
+    char *cursor = args;
+    long x = 0, y = 0, degrees = 0;
+    if (!parse_long(next_token(&cursor), -20000, 20000, &x) ||
+        !parse_long(next_token(&cursor), -20000, 20000, &y)) {
+        echo("[错误] pt <x_mm> <y_mm> [deg] [dwell_ms]\r\n");
+        return;
+    }
+    const char *angle_arg = next_token(&cursor);
+    if (angle_arg != NULL && !parse_long(angle_arg, -360, 360, &degrees)) {
+        echo("[错误] 角度范围 -360..360\r\n");
+        return;
+    }
+    long dwell = (long)default_dwell_ms;
+    const char *dwell_arg = next_token(&cursor);
+    if (dwell_arg != NULL &&
+        (!parse_long(dwell_arg, 0, 10000, &dwell) || !no_more_tokens(&cursor))) {
+        echo("[错误] 停留 0..10000 ms\r\n");
+        return;
+    }
+    if (!nav_add_point((int32_t)x, (int32_t)y, (int32_t)(degrees * 10), (uint32_t)dwell)) {
+        echo("[错误] 路径已满（16 点）\r\n");
+        return;
+    }
+    log_printf("[路径] 第 %u 点 (%ld,%ld)mm %ld度 停%ldms\r\n",
+               (unsigned)nav_path_len(), x, y, degrees, dwell);
+}
+
+static void path_list(char *args)
+{
+    (void)args;
+    const uint8_t length = nav_path_len();
+    if (length == 0U) {
         echo("[路径] 空\r\n");
         return;
     }
-    log_printf("[路径] 共 %u 点，当前执行到第 %u 点\r\n",
-               (unsigned)n, (unsigned)(nav_path_index() + 1U));
-    for (uint8_t i = 0U; i < n; i++) {
-        int32_t x = 0, y = 0, d = 0;
-        uint32_t dw = 0U;
-        nav_path_get(i, &x, &y, &d, &dw);
-        log_printf("  %u: (%ld, %ld) mm  %ld.%ld 度 停%lums%s\r\n",
-                   (unsigned)(i + 1U), (long)x, (long)y,
-                   (long)(d / 10), (long)((d < 0 ? -d : d) % 10), (unsigned long)dw,
-                   (i == nav_path_index() && nav_busy()) ? "  <-- 当前" : "");
+    for (uint8_t i = 0; i < length; i++) {
+        int32_t x = 0, y = 0, degrees = 0;
+        uint32_t dwell = 0U;
+        nav_path_get(i, &x, &y, &degrees, &dwell);
+        log_printf("  %u: (%ld,%ld)mm %ld.%ld度 停%lums%s\r\n", (unsigned)(i + 1U),
+                   (long)x, (long)y, (long)(degrees / 10),
+                   (long)((degrees < 0 ? -degrees : degrees) % 10),
+                   (unsigned long)dwell, i == nav_path_index() && nav_busy() ? " *" : "");
     }
 }
 
-static void cmd_path_run(void)
+static void path_clear(char *args)
 {
-    if (motion_busy()) {
-        echo("[路径] 正在执行 G/T，请先发 S 停车\r\n");
-        return;
-    }
+    (void)args;
+    nav_clear_path();
+    echo("[路径] 已清空\r\n");
+}
+
+static void path_run(char *args)
+{
+    (void)args;
+    if (!motion_ready()) return;
     if (nav_path_len() == 0U) {
-        echo("[错误] 路径为空，先用 pt 添加\r\n");
+        echo("[错误] 路径为空\r\n");
         return;
     }
     nav_run_path();
-    log_printf("[路径] 开始执行 %u 个点\r\n", (unsigned)nav_path_len());
+    log_printf("[路径] 开始执行 %u 点\r\n", (unsigned)nav_path_len());
 }
 
-static void cmd_axis(char *args, char axis)
+static void path_stop(char *args)
 {
-    char *p = args;
-    long v = 0;
-    if (!parse_long(next_token(&p), -1, 1, &v) || v == 0) {
-        echo("[错误] 用法: sx +1 / sx -1（sy、sw 同理）\r\n");
-        return;
-    }
-    int32_t mx = 0, my = 0, md10 = 0;
-    nav_get_pose(&mx, &my, &md10);
-    log_printf("[位姿] X=%ld mm  Y=%ld mm  航向=%ld.%ld 度\r\n",
-               (long)mx, (long)my, (long)(md10 / 10),
-               (long)((md10 < 0 ? -md10 : md10) % 10));
-    int sx = 1, sy = 1, sw = 1;
-    chassis_get_axis_signs(&sx, &sy, &sw);
-    if (axis == 'x') { sx = (int)v; }
-    else if (axis == 'y') { sy = (int)v; }
-    else { sw = (int)v; }
-    chassis_set_axis_signs(sx, sy, sw);
-    log_printf("[底盘] 符号 SX=%+d SY=%+d SW=%+d\r\n", sx, sy, sw);
+    (void)args;
+    nav_stop();
+    motion_stop();
+    echo("[导航] 已停止\r\n");
 }
 
-static void cmd_wheel_rpm(char *args)
+static void set_gains(char *args)
 {
-    char *p = args;
-    long r[4] = {0, 0, 0, 0};
-    for (uint8_t i = 0U; i < 4U; i++) {
-        if (!parse_long(next_token(&p), -500, 500, &r[i])) {
-            echo("[错误] 用法: w <r1> <r2> <r3> <r4>，各 -500~500 RPM\r\n");
-            return;
-        }
-    }
-    speed_ctrl_set_all((int32_t)r[0], (int32_t)r[1], (int32_t)r[2], (int32_t)r[3]);
-    log_printf("[闭环] 目标 1=%ld 2=%ld 3=%ld 4=%ld RPM\r\n", r[0], r[1], r[2], r[3]);
-}
-
-static void cmd_gains(char *args)
-{
-    char *p = args;
+    char *cursor = args;
     long kp = 0, ki = 0;
-    if (!parse_long(next_token(&p), 0, 5000, &kp) ||
-        !parse_long(next_token(&p), 0, 1000, &ki)) {
-        echo("[错误] 用法: k <kp x100> <ki x100>，例如 k 400 15 表示 Kp=4.00 Ki=0.15\r\n");
+    if (!parse_long(next_token(&cursor), 0, 5000, &kp) ||
+        !parse_long(next_token(&cursor), 0, 1000, &ki) || !no_more_tokens(&cursor)) {
+        echo("[错误] k <kp x100> <ki x100>\r\n");
         return;
     }
     speed_ctrl_set_gains((int32_t)kp, (int32_t)ki);
-    log_printf("[闭环] 增益 Kp=%ld.%02ld Ki=%ld.%02ld\r\n",
-               (long)(kp / 100), (long)(kp % 100),
-               (long)(ki / 100), (long)(ki % 100));
+    log_printf("[闭环] Kp=%ld.%02ld Ki=%ld.%02ld\r\n",
+               (long)(kp / 100), (long)(kp % 100), (long)(ki / 100), (long)(ki % 100));
 }
 
-static void cmd_invert(char *args)
+static void profile(char *args)
 {
-    char *p = args;
-    long ch = 0;
-    if (!parse_long(next_token(&p), 1, (long)MOTOR_COUNT, &ch)) {
-        echo("[错误] 用法: i <ch 1-4>\r\n");
-        return;
-    }
-    uint8_t idx = (uint8_t)(ch - 1);
-    bool now = !motor_get_reversed(idx);
-    motor_set_reversed(idx, now);
-    log_printf("[电机%ld] 方向已%s\r\n", ch, now ? "反转" : "恢复正常");
-}
-
-/* ============================================================================
- * 行处理
- * ==========================================================================*/
-static bool stationary(void)
-{
-    if (nav_busy() || motion_busy() || stepper_busy()) return false;
-    for (int ch = 0; ch < 4; ch++) {
-        if (speed_ctrl_get(ch)->target || motor_get_duty(ch) || abs(encoder_get_rpm(ch)) > 2) return false;
-    }
-    return true;
-}
-
-static void cmd_profile(char *args)
-{
-    char *p = args;
-    const char *arg = next_token(&p);
-    if (arg) {
-        long v[5];
-        for (int i=0; i<5; i++) {
-            if (!parse_long(i ? next_token(&p) : arg, 1, 2000, &v[i])) goto invalid;
+    char *cursor = args;
+    const char *first = next_token(&cursor);
+    if (first != NULL) {
+        long value[5];
+        for (int i = 0; i < 5; i++) {
+            if (!parse_long(i == 0 ? first : next_token(&cursor), 1, 2000, &value[i])) {
+                goto invalid;
+            }
         }
-        profile_config_t c = {v[0],v[1],v[2],v[3],v[4]};
-        if (next_token(&p) || !profile_valid(&c)) goto invalid;
-        profile_config = c;
+        const profile_config_t candidate = {value[0], value[1], value[2], value[3], value[4]};
+        if (!no_more_tokens(&cursor) || !profile_valid(&candidate)) goto invalid;
+        profile_config = candidate;
     }
-    int32_t kp, ki;
+    int32_t kp = 0, ki = 0;
     speed_ctrl_get_gains(&kp, &ki);
-    log_printf("[PROF] G=%ld path=%ld RPM accel=%ld decel=%ld RPM/s posKp100=%ld wheelPI100=%ld,%ld\r\n",
-        (long)profile_config.move_rpm, (long)profile_config.path_rpm, (long)profile_config.accel,
-        (long)profile_config.decel, (long)profile_config.kp100, (long)kp, (long)ki);
+    log_printf("[PROF] G=%ld path=%ld RPM accel=%ld decel=%ld kp100=%ld wheelPI=%ld,%ld\r\n",
+               (long)profile_config.move_rpm, (long)profile_config.path_rpm,
+               (long)profile_config.accel, (long)profile_config.decel,
+               (long)profile_config.kp100, (long)kp, (long)ki);
     return;
 invalid:
     echo("[错误] prof <5..240> <5..240> <10..800> <10..1000> <10..2000>\r\n");
 }
 
-static void cmd_step(char *args)
+static void stepper_command(char *args)
 {
-    const char *op = next_token(&args);
-    if (op) {
-        long a,b;
-        if (!strcmp(op,"info") && !next_token(&args)) {
+    char *cursor = args;
+    const char *op = next_token(&cursor);
+    if (op != NULL) {
+        long a = 0, b = 0;
+        if (!strcmp(op, "info") && no_more_tokens(&cursor)) {
             if (!stationary() || !stepper_info()) echo("[STEP INFO] 请先停稳并确认驱动已失能\r\n");
-        } else if (!strcmp(op,"limit") && parse_long(next_token(&args),0,5000,&a) &&
-            !next_token(&args) && !stepper_busy()) {
-            config_get()->step_limit_ma = a;
-        } else if (!strcmp(op,"move") && parse_long(next_token(&args),-32000,32000,&a) &&
-                   parse_long(next_token(&args),1,120,&b) && !next_token(&args)) {
-            if (!stepper_move(a,b)) echo("[STEP] rejected (limit, distance, state or latch)\r\n");
-        } else if (!strcmp(op,"stop") && !next_token(&args)) stepper_stop();
-        else if (!strcmp(op,"reset") && !next_token(&args)) stepper_reset();
-        else echo("[错误] step [info | limit mA | move pulses rpm | stop | reset]\r\n");
+        } else if (!strcmp(op, "limit") && parse_long(next_token(&cursor), 0, 5000, &a) &&
+                   no_more_tokens(&cursor) && !stepper_busy()) {
+            config_get()->step_limit_ma = (int32_t)a;
+        } else if (!strcmp(op, "move") &&
+                   parse_long(next_token(&cursor), -32000, 32000, &a) &&
+                   parse_long(next_token(&cursor), 1, 120, &b) && no_more_tokens(&cursor)) {
+            if (!stepper_move((int32_t)a, (uint16_t)b)) echo("[STEP] rejected\r\n");
+        } else if (!strcmp(op, "stop") && no_more_tokens(&cursor)) {
+            stepper_stop();
+        } else if (!strcmp(op, "reset") && no_more_tokens(&cursor)) {
+            stepper_reset();
+        } else {
+            echo("[错误] step [info|limit mA|move pulses rpm|stop|reset]\r\n");
+        }
     }
     stepper_report();
 }
@@ -703,354 +499,250 @@ static void cmd_step(char *args)
 static void servo_status(void)
 {
     static const char *const names[] = {"云台", "载物台", "夹爪"};
-    const cfg_t *cfg = config_get();
+    const cfg_t *config = config_get();
     for (unsigned i = 0; i < SERVO_COUNT; i++) {
-        const servo_limits_t *p = &cfg->servo[i];
-        log_printf("[J%u %s] %ddeg %uus %u..%u C=%u %s\r\n", i+1, names[i],
-                   servo_get_angle(i), servo_get_pulse_us(i), p->min_us, p->max_us,
-                   p->center_us, servo_is_released(i) ? "释放" : "输出");
+        const servo_limits_t *limits = &config->servo[i];
+        log_printf("[J%u %s] %ddeg %uus %u..%u C=%u %s\r\n", i + 1U, names[i],
+                   servo_get_angle(i), servo_get_pulse_us(i), limits->min_us,
+                   limits->max_us, limits->center_us, servo_is_released(i) ? "释放" : "输出");
     }
-    log_printf("[J] boot=%d (-1=释放) field_inhibit=%u\r\n", cfg->gimbal_boot_deg, FIELD_TEST_BOOT);
+    log_printf("[J] boot=%d field_inhibit=%u\r\n", config->gimbal_boot_deg, FIELD_TEST_BOOT);
 }
 
-static void cmd_servo(char *args)
+static void servo_command(char *args)
 {
-    const char *op = next_token(&args);
-    if (!op || !op[0] || op[1]) goto invalid;
-    int action = tolower((unsigned char)op[0]);
-    long channel, value;
-    if (action == 's' && !next_token(&args)) {
+    char *cursor = args;
+    const char *op = next_token(&cursor);
+    if (op == NULL || op[0] == '\0' || op[1] != '\0') goto invalid;
+    const int action = tolower((unsigned char)op[0]);
+    long channel = 0, value = 0;
+    if (action == 's' && no_more_tokens(&cursor)) {
         servo_status();
         return;
     }
     if (action == 'c' || action == 'r') {
-        const char *which = next_token(&args);
-        channel = 0;
-        if (which && (!parse_long(which, 1, SERVO_COUNT, &channel) || next_token(&args))) goto invalid;
+        const char *which = next_token(&cursor);
+        if (which != NULL && (!parse_long(which, 1, SERVO_COUNT, &channel) || !no_more_tokens(&cursor))) {
+            goto invalid;
+        }
         for (unsigned i = 0; i < SERVO_COUNT; i++) {
-            if (channel && channel != (long)i+1) continue;
-            if (action == 'c') servo_center(i);
-            else servo_release(i);
+            if (channel && channel != (long)i + 1) continue;
+            if (action == 'c') servo_center(i); else servo_release(i);
         }
         servo_status();
         return;
     }
     if (action == 'b') {
-        if (!parse_long(next_token(&args), SERVO_BOOT_RELEASE, SERVO_ANGLE_MAX, &value) ||
-            next_token(&args)) goto invalid;
+        if (!parse_long(next_token(&cursor), SERVO_BOOT_RELEASE, SERVO_ANGLE_MAX, &value) ||
+            !no_more_tokens(&cursor)) goto invalid;
         config_get()->gimbal_boot_deg = (int16_t)value;
-        log_printf("[J] boot=%ld; save 后下次上电生效\r\n", value);
+        log_printf("[J] boot=%ld；save 后下次上电生效\r\n", value);
         return;
     }
     if (action == 'm') {
-        long channel_m, target_us, duration_ms;
-        if (!parse_long(next_token(&args), 1, SERVO_COUNT, &channel_m) ||
-            !parse_long(next_token(&args), 500, 2500, &target_us) ||
-            !parse_long(next_token(&args), 20, 60000, &duration_ms) ||
-            next_token(&args)) goto invalid;
-        uint8_t m_idx = (uint8_t)(channel_m - 1);
-        const servo_limits_t *m_limits = &config_get()->servo[m_idx];
-        if (target_us < (long)m_limits->min_us || target_us > (long)m_limits->max_us ||
-            !servo_ramp_start(m_idx, (uint16_t)target_us, (uint32_t)duration_ms))
-            goto invalid;
-        log_printf("[J%ld] RAMP %ldus %ldms\r\n", channel_m, target_us, duration_ms);
+        long target_us = 0, duration_ms = 0;
+        if (!parse_long(next_token(&cursor), 1, SERVO_COUNT, &channel) ||
+            !parse_long(next_token(&cursor), 500, 2500, &target_us) ||
+            !parse_long(next_token(&cursor), 20, 60000, &duration_ms) ||
+            !no_more_tokens(&cursor)) goto invalid;
+        const uint8_t index = (uint8_t)(channel - 1);
+        const servo_limits_t *limits = &config_get()->servo[index];
+        if (target_us < limits->min_us || target_us > limits->max_us ||
+            !servo_ramp_start(index, (uint16_t)target_us, (uint32_t)duration_ms)) goto invalid;
+        log_printf("[J%ld] RAMP %ldus %ldms\r\n", channel, target_us, duration_ms);
         return;
     }
-    const char *number = (action == 'p' || action == 'u') ? next_token(&args) : op;
-    if (!parse_long(number, 1, SERVO_COUNT, &channel)) goto invalid;
-    uint8_t idx = (uint8_t)(channel-1);
+
+    const char *channel_arg = action == 'p' || action == 'u' ? next_token(&cursor) : op;
+    if (!parse_long(channel_arg, 1, SERVO_COUNT, &channel)) goto invalid;
+    const uint8_t index = (uint8_t)(channel - 1U);
     if (action == 'p') {
-        long lo, hi, mid;
-        if (!parse_long(next_token(&args), 500, 2500, &lo) ||
-            !parse_long(next_token(&args), 500, 2500, &hi) ||
-            !parse_long(next_token(&args), 500, 2500, &mid) || next_token(&args) ||
-            !servo_configure(idx, lo, hi, mid)) goto invalid;
-        log_printf("[J%ld] %ld..%ldus C=%ldus; save 保存\r\n", channel, lo, hi, mid);
+        long lo = 0, hi = 0, center = 0;
+        if (!parse_long(next_token(&cursor), 500, 2500, &lo) ||
+            !parse_long(next_token(&cursor), 500, 2500, &hi) ||
+            !parse_long(next_token(&cursor), 500, 2500, &center) ||
+            !no_more_tokens(&cursor) ||
+            !servo_configure(index, (uint16_t)lo, (uint16_t)hi, (uint16_t)center)) goto invalid;
+        log_printf("[J%ld] %ld..%ldus C=%ldus；save 保存\r\n", channel, lo, hi, center);
         return;
     }
     if (action == 'u') {
-        const servo_limits_t *p = &config_get()->servo[idx];
-        if (!parse_long(next_token(&args), p->min_us, p->max_us, &value) || next_token(&args))
-            goto invalid;
-        servo_set_pulse_us(idx, value);
+        const servo_limits_t *limits = &config_get()->servo[index];
+        if (!parse_long(next_token(&cursor), limits->min_us, limits->max_us, &value) ||
+            !no_more_tokens(&cursor)) goto invalid;
+        servo_set_pulse_us(index, (uint16_t)value);
     } else {
-        if (!parse_long(next_token(&args), 0, SERVO_ANGLE_MAX, &value) || next_token(&args))
-            goto invalid;
-        servo_set_angle(idx, value);
+        if (!parse_long(next_token(&cursor), 0, SERVO_ANGLE_MAX, &value) ||
+            !no_more_tokens(&cursor)) goto invalid;
+        servo_set_angle(index, (int16_t)value);
     }
-    log_printf("[J%ld] %ddeg %uus\r\n", channel, servo_get_angle(idx), servo_get_pulse_us(idx));
+    log_printf("[J%ld] %ddeg %uus\r\n", channel, servo_get_angle(index), servo_get_pulse_us(index));
     return;
 invalid:
-    echo("[错误] J 通道/参数越界或格式错误，J S 查范围，? 查用法\r\n");
+    echo("[错误] J 参数错误，J S 查状态，? 查用法\r\n");
+}
+
+static void qr_command(char *args)
+{
+    char *cursor = args;
+    const char *op = next_token(&cursor);
+    if (op == NULL) {
+        competition_report();
+    } else if (!strcmp(op, "plan") && no_more_tokens(&cursor)) {
+        if (stationary()) competition_preview(); else echo("[QR] 请先停车\r\n");
+    } else if (!strcmp(op, "scan") && no_more_tokens(&cursor)) {
+        if (!stationary()) echo("[QR] 请先停车\r\n");
+        else if (!competition_scan()) echo("[QR] WAIT\r\n");
+    } else {
+        echo("[QR] qr [scan|plan]\r\n");
+    }
+}
+
+static void k230_command(char *args)
+{
+    char *cursor = args;
+    const char *op = next_token(&cursor);
+    if (op == NULL) {
+        k230_report();
+    } else if (!no_more_tokens(&cursor) || !k230_request(op)) {
+        echo("[K230] 忙或命令无效；超时后可发 k230 STOP\r\n");
+    } else {
+        log_printf("[K230] TX %s\r\n", op);
+    }
+}
+
+typedef void (*command_fn)(char *);
+typedef struct {
+    const char *name;
+    command_fn run;
+    bool query; /* 允许在运动/导航执行期间读取或停止。 */
+} command_t;
+
+static const command_t commands[] = {
+    {"?", help, true}, {"h", help, true}, {"t", status, true},
+    {"imu", imu_status, true}, {"pose", pose, true}, {"step", stepper_command, true},
+    {"pstop", path_stop, true},
+    {"imuinit", imu_reinit, false}, {"zero", zero_pose, false},
+    {"cal", calibration, false}, {"prof", profile, false}, {"k", set_gains, false},
+    {"save", save_config, false}, {"restore", reset_config, false},
+    {"auto", auto_run, false}, {"loop", loop_run, false}, {"dwell", set_dwell, true},
+    {"G", go_distance, false}, {"T", turn_degrees, false},
+    {"goto", go_to, false}, {"pt", path_add, false}, {"plist", path_list, true},
+    {"pclear", path_clear, false}, {"prun", path_run, false},
+    {"J", servo_command, false}, {"j", servo_command, false},
+    {"qr", qr_command, false}, {"k230", k230_command, false},
+};
+
+static const command_t *find_command(const char *name)
+{
+    for (size_t i = 0; i < sizeof commands / sizeof commands[0]; i++) {
+        if (!strcmp(name, commands[i].name)) return &commands[i];
+    }
+    return NULL;
+}
+
+static void stop_all(void)
+{
+    teach_stop("STOP");
+    stepper_stop();
+    nav_stop();
+    motion_stop();
+    competition_cancel();
+    if (k230_state() != K_IDLE) k230_request("STOP");
+    echo("[底盘] 停止\r\n");
 }
 
 static void execute(char *line)
 {
     char *p = line;
-    while (*p == ' ' || *p == '\t') {
-        p++;
-    }
-    if (*p == '\0') {
-        return;
-    }
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\0') return;
 
-    if (*p=='~') {
-        if(!strcmp(p,"~X")) { trial_stop("STOP"); nav_stop(); motion_stop(); }
-        else if(trial_active()) return;
+    if (*p == '~') {
+        if (!strcmp(p, "~X")) {
+            nav_stop();
+            motion_stop();
+        }
         teach_command(p);
         return;
     }
-    if (teach_active() && strcmp(p,"S") && strcmp(p,"s")) {
-        if(*p!='@') teach_stop("CONFLICT");
-        return;
-    }
-    if (match_word(p,"trial")) {
-        char *args=p+5;
-        const char *op=next_token(&args);
-        if (!op) { trial_report(); return; }
-        if (!strcmp(op,"ping") && !next_token(&args)) { trial_ping(); return; }
-        long value;
-        if (!op[1] && parse_long(next_token(&args),-2000,2000,&value) &&
-            !next_token(&args) && stationary() && trial_begin(op[0],value)) return;
-        echo("[TRIAL] REJECT\r\n");
-        return;
-    }
-    if (trial_active() && !match_word(p,"S") && !match_word(p,"s")) {
-        if (match_word(p,"pstop")) trial_stop("STOP");
-        else echo("[TRIAL] busy, S to stop\r\n");
-        return;
-    }
-    /* An unexpected console line cannot replace the current position reference. */
-    if ((motion_busy() || nav_busy()) && !match_word(p,"S") && !match_word(p,"s") &&
-        !match_word(p,"ms") && !match_word(p,"pose") && !match_word(p,"imu") &&
-        !match_word(p,"pstop") && !match_word(p,"step") && *p!='@') {
-        echo("[busy] S to stop\r\n"); return;
-    }
-    if (match_word(p,"J") || match_word(p,"j")) { cmd_servo(p+1); return; }
-    if (*p=='@') { competition_receive(p); return; }
-    if (match_word(p,"qr")) {
-        char *args=p+2;
-        const char *op=next_token(&args);
-        if (!op) competition_report();
-        else if (next_token(&args)) echo("[QR] qr [scan|plan]\r\n");
-        else if (!strcmp(op,"plan")) {
-            if (stationary()) competition_preview();
-            else echo("[QR] 请先停车\r\n");
-        }
-        else if (strcmp(op,"scan")) echo("[QR] qr [scan|plan]\r\n");
-        else if (!stationary()) echo("[QR] 请先停车\r\n");
-        else if (!competition_scan()) echo("[QR] WAIT\r\n");
-        return;
-    }
-    if (match_word(p,"k230")) {
-        char *args=p+4;
-        const char *op=next_token(&args);
-        if (!op) k230_report();
-        else if (next_token(&args) || !k230_request(op))
-            echo("[K230] 忙或命令无效。超时后发 k230 STOP 等 OK STOP\r\n");
-        else log_printf("[K230] TX %s\r\n",op);
-        return;
-    }
-    if (match_word(p,"step")) { cmd_step(p+4); return; }
-    if (match_word(p,"prof")) { cmd_profile(p+4); return; }
-    if ((match_word(p,"imucal") || match_word(p,"imuinit") || match_word(p,"save") ||
-         match_word(p,"restore")) && !stationary()) {
-        echo("[错误] 请先停车并等四轮停稳。\r\n"); return;
-    }
-    if (match_word(p,"G") || match_word(p,"T") || match_word(p,"prun") || match_word(p,"goto")) {
-        if(!imu_ok()) { echo("[IMU] pose unavailable\r\n"); return; }
-        if(!stationary() || imu_data()->quiet_ms<260) { echo("[IMU] wait for rest\r\n"); return; }
-        if (!speed_ctrl_is_enabled()) speed_ctrl_enable(true);
-    }
-    /* 标定：cal [kx ky kw] */
-    if (p[0] == 'c' && p[1] == 'a' && p[2] == 'l' &&
-        (p[3] == '\0' || p[3] == ' ' || p[3] == '\t')) {
-        cmd_cal(p + 3);
+    /* 任务码回包不是操作命令；测线期间不能被误判或打断。 */
+    if (*p == '@') {
+        if (!teach_active()) competition_receive(p);
         return;
     }
 
-    /* 配置保存 / 自动运行 */
-    if (match_word(p, "save"))    { cmd_save();              return; }
-    if (match_word(p, "auto"))    { cmd_auto(p + 4);         return; }
-    if (match_word(p, "loop"))    { cmd_loop(p + 4);         return; }
-    if (match_word(p, "restore")) { cmd_restore();           return; }
-
-    /* 段间停留时间：dwell <ms> */
-    if (match_word(p, "dwell")) {
-        char *q = p + 5;
-        while (*q == ' ' || *q == '\t') { q++; }
-        long ms = -1;
-        if (parse_long(q, 0, 10000, &ms)) {
-            nav_set_dwell((uint32_t)ms);
-            log_printf("[导航] 段间停留设为 %ld ms\r\n", ms);
-        } else {
-            log_printf("[导航] 段间停留 %lu ms\r\n", (unsigned long)nav_get_dwell());
-        }
+    const char *name = next_token(&p);
+    if (!strcmp(name, "S") || !strcmp(name, "s")) {
+        stop_all();
         return;
     }
-
-    /* 导航命令（多字母，按前缀匹配） */
-    if (match_word(p, "goto"))   { cmd_goto(p + 4);          return; }
-    if (match_word(p, "ms"))      { cmd_motion_state();       return; }
-    if (match_word(p, "i2cscan")) { cmd_i2cscan();           return; }
-    if (match_word(p, "imuinit")) { cmd_imuinit();           return; }
-    if (match_word(p, "imucal")) { echo("[IMU] use ~0 ~1 ~2\r\n");        return; }
-    if (match_word(p, "imuzero")){ imu_zero_yaw(); motion_resync_imu(); echo("[IMU] 航向已清零\r\n"); return; }
-    if (match_word(p, "imu"))    { cmd_imu();                return; }
-    if (match_word(p, "pose"))   { cmd_pose();               return; }
-    if (match_word(p, "zero"))   { nav_zero(); echo("[导航] 当前位置已设为原点 (0,0,0)\r\n"); return; }
-    if (match_word(p, "pt"))     { cmd_path_add(p + 2);      return; }
-    if (match_word(p, "pclear")) { nav_clear_path(); echo("[路径] 已清空\r\n"); return; }
-    if (match_word(p, "plist"))  { cmd_path_list();          return; }
-    if (match_word(p, "prun"))   { cmd_path_run();           return; }
-    if (match_word(p, "pstop"))  { nav_stop(); motion_stop(); echo("[导航] 已停止\r\n"); return; }
-
-    /* 距离 / 角度运动：G / T */
-    if ((p[0] == 'G' || p[0] == 'T') && (p[1] == ' ' || p[1] == '\t')) {
-        if (nav_busy()) { echo("[里程] 正在导航，请先发 pstop\r\n"); return; }
-        if (p[0] == 'G') { cmd_go(p + 1); return; }
-        cmd_turn_deg(p + 1);
+    if (teach_active()) {
+        teach_stop("CONFLICT");
         return;
     }
-
-    /* 三轴符号调整：sx / sy / sw */
-    if (p[0] == 's' && p[2] != '\0' && (p[2] == ' ' || p[2] == '\t')) {
-        if (p[1] == 'x') { cmd_axis(p + 2, 'x'); return; }
-        if (p[1] == 'y') { cmd_axis(p + 2, 'y'); return; }
-        if (p[1] == 'w') { cmd_axis(p + 2, 'w'); return; }
-    }
-
-    /* 大写运动预设
-     * ★ 按键坐标系旋转 90°（用户要求）：
-     *      前进信号 -> 实际向右     右信号 -> 实际向后
-     *      后信号   -> 实际向左     左信号 -> 实际向前
-     *   Q/E 转向不变。
-     */
-    /* A truncated @QR line must never be interpreted as a 'Q' turn. */
-    if (strchr("FRBLQE",*p) && p[1]) {
-        echo("[错误] 单键运动命令有多余字符\r\n");
+    const command_t *command = find_command(name);
+    if (command == NULL) {
+        log_printf("[控制台] 未知命令 %s\r\n", name);
         return;
     }
-    switch (*p) {
-    case 'F': chassis_strafe_right(s_speed); log_printf("[键] 前进->右移 %d\r\n", (int)s_speed); return;
-    case 'R': chassis_backward(s_speed);     log_printf("[键] 右->后退 %d\r\n", (int)s_speed); return;
-    case 'B': chassis_strafe_left(s_speed);  log_printf("[键] 后->左移 %d\r\n", (int)s_speed); return;
-    case 'L': chassis_forward(s_speed);      log_printf("[键] 左->前进 %d\r\n", (int)s_speed); return;
-    case 'Q': chassis_turn_left(s_speed);    log_printf("[底盘] 左转 %d\r\n", (int)s_speed); return;
-    case 'E': chassis_turn_right(s_speed);   log_printf("[底盘] 右转 %d\r\n", (int)s_speed); return;
-    case 'S': case 's':
-        teach_stop("STOP");
-        trial_stop("STOP");
-        stepper_stop(); nav_stop(); motion_stop();
-        competition_cancel();
-        if (k230_state()!=K_IDLE) k230_request("STOP");
-        echo("[底盘] 停止\r\n");
+    if (!command->query && (motion_busy() || nav_busy())) {
+        echo("[busy] 先发 pstop 或 S\r\n");
         return;
-    default: break;
     }
-
-    char key = (char)tolower((unsigned char)*p);
-    char *args = p + 1;
-    while (*args == ' ' || *args == '\t') {
-        args++;
-    }
-
-    switch (key) {
-    case '?':
-    case 'h':
-        console_print_help();
-        break;
-    case 'v':
-        cmd_velocity(args);
-        break;
-    case 'm':
-        cmd_motor(args);
-        break;
-    case 'a':
-        cmd_all(args);
-        break;
-    case 'r':
-        cmd_set_speed(args);
-        break;
-    case 'e':
-        cmd_speed_view();
-        break;
-    case 'z':
-        encoder_reset_all();
-        echo("[编码器] 已清零\r\n");
-        break;
-    case 'i':
-        cmd_invert(args);
-        break;
-    case 'w':
-        cmd_wheel_rpm(args);
-        break;
-    case 'c':
-        if (motion_busy() || nav_busy()) { echo("[错误] 定位中，请先停车。\r\n"); return; }
-        speed_ctrl_enable(!speed_ctrl_is_enabled());
-        log_printf("[闭环] 已%s\r\n", speed_ctrl_is_enabled() ? "开启" : "关闭");
-        break;
-    case 'k':
-        cmd_gains(args);
-        break;
-    case 't':
-        cmd_status();
-        break;
-    default:
-        log_printf("[控制台] 未知命令 '%c'\r\n", key);
-        echo("输入 ? 查看帮助\r\n");
-        break;
-    }
+    command->run(p);
 }
 
-/* ============================================================================
- * 公共接口
- * ==========================================================================*/
 void console_init(void)
 {
-    s_line_len = 0U;
-    s_overflow = false;
-    s_drops = uart_rx_drop_count(CONSOLE_UART);
-    echo("\r\n麦克纳姆轮底盘控制台就绪（输入 ? 查看帮助）\r\n> ");
+    line_length = 0U;
+    line_overflow = false;
+    previous_drops = uart_rx_drop_count(CONSOLE_UART);
+    echo("\r\n麦轮控制台就绪（? 帮助）\r\n> ");
 }
 
 void console_poll(void)
 {
-    uint8_t b;
-    while (uart_read_byte(CONSOLE_UART, &b)) {
-        uint32_t drops = uart_rx_drop_count(CONSOLE_UART);
-        if (drops != s_drops) {
-            s_drops = drops;
-            s_overflow = true;
+    uint8_t byte;
+    while (uart_read_byte(CONSOLE_UART, &byte)) {
+        const uint32_t drops = uart_rx_drop_count(CONSOLE_UART);
+        if (drops != previous_drops) {
+            previous_drops = drops;
+            line_overflow = true;
         }
-        if (b == '\r' || b == '\n') {
+        if (byte == '\r' || byte == '\n') {
             echo("\r\n");
-            if (s_overflow) {
-                if(teach_active()) teach_stop("UART");
-                if (s_line_len==1 && (s_line[0]=='S' || s_line[0]=='s')) {
-                    s_line[1]=0;
-                    execute(s_line);
-                } else echo("[错误] 命令过长或串口丢包，整行已丢弃。\r\n");
-                s_overflow = false;
-                s_line_len = 0;
-            } else if (s_line_len > 0U) {
-                s_line[s_line_len] = '\0';
-                s_line_len = 0U;
-                execute(s_line);
+            if (line_overflow) {
+                if (teach_active()) teach_stop("UART");
+                if (line_length == 1U && (line_buffer[0] == 'S' || line_buffer[0] == 's')) {
+                    line_buffer[1] = '\0';
+                    execute(line_buffer);
+                } else {
+                    echo("[错误] 命令过长或串口丢包，整行丢弃\r\n");
+                }
+                line_overflow = false;
+                line_length = 0U;
+            } else if (line_length > 0U) {
+                line_buffer[line_length] = '\0';
+                line_length = 0U;
+                execute(line_buffer);
             }
             echo("> ");
             return;
-        } else if (b == 0x08U || b == 0x7FU) {
-            if (s_line_len > 0U) {
-                s_line_len--;
+        }
+        if (byte == 0x08U || byte == 0x7FU) {
+            if (line_length > 0U) {
+                line_length--;
                 echo("\b \b");
             }
-        } else if (b >= 0x20U && b <= 0x7EU) {
-            if (s_line_len < (CONSOLE_LINE_MAX - 1U)) {
-                s_line[s_line_len++] = (char)b;
-                char tmp[2] = { (char)b, '\0' };
-                if(s_line[0]!='~') echo(tmp);
-            } else s_overflow = true;
+        } else if (byte >= 0x20U && byte <= 0x7EU) {
+            if (line_length < CONSOLE_LINE_MAX - 1U) {
+                line_buffer[line_length++] = (char)byte;
+                const char output[2] = {(char)byte, '\0'};
+                if (line_buffer[0] != '~') echo(output);
+            } else {
+                line_overflow = true;
+            }
         }
     }
 }

@@ -11,6 +11,8 @@
 #include <stddef.h>
 #include "imu.h"
 #include "clock.h"
+#include "config.h"
+#include "log.h"
 #include <math.h>
 #include <string.h>
 #include "imu_mount.h"
@@ -47,8 +49,6 @@ static uint32_t last_sample;
 static mounting_t mount;
 static float level[3];
 static bool have_level, have_mount, s_ok;
-static int      s_i2c_err   = 0;
-static int      s_who       = -1;
 
 /* ---------------- 位操作 ---------------- */
 static inline void scl_hi(void) { GPIOB_ODR |=  (1UL << PIN_SCL); }
@@ -83,7 +83,7 @@ static void bb_init(void)
 }
 
 /* 总线解锁：SDA 低时给 SCL 打 9 个脉冲，再产生 STOP */
-void imu_i2c_recover(void)
+static void i2c_recover(void)
 {
     sda_hi();
     scl_hi();
@@ -171,11 +171,12 @@ static uint8_t bb_read(int ack)
 static int mpu_write_reg(uint8_t reg, uint8_t val)
 {
     bb_start();
-    if (bb_write((uint8_t)(MPU_ADDR << 1)) != 0) { bb_stop(); s_i2c_err = 2; return 0; }
-    if (bb_write(reg) != 0)                     { bb_stop(); s_i2c_err = 3; return 0; }
-    if (bb_write(val) != 0)                     { bb_stop(); s_i2c_err = 4; return 0; }
+    if (bb_write((uint8_t)(MPU_ADDR << 1)) != 0 ||
+        bb_write(reg) != 0 || bb_write(val) != 0) {
+        bb_stop();
+        return 0;
+    }
     bb_stop();
-    s_i2c_err = 0;
     return 1;
 }
 
@@ -184,47 +185,30 @@ static int mpu_read_regs(uint8_t reg, uint8_t *buf, uint8_t len)
     if (len == 0U) { return 0; }
 
     bb_start();
-    if (bb_write((uint8_t)(MPU_ADDR << 1)) != 0) { bb_stop(); s_i2c_err = 2; return 0; }
-    if (bb_write(reg) != 0)                     { bb_stop(); s_i2c_err = 3; return 0; }
+    if (bb_write((uint8_t)(MPU_ADDR << 1)) != 0 || bb_write(reg) != 0) {
+        bb_stop();
+        return 0;
+    }
 
     bb_start();                                  /* 重复起始 */
-    if (bb_write((uint8_t)((MPU_ADDR << 1) | 1U)) != 0) { bb_stop(); s_i2c_err = 2; return 0; }
+    if (bb_write((uint8_t)((MPU_ADDR << 1) | 1U)) != 0) {
+        bb_stop();
+        return 0;
+    }
 
     for (uint8_t i = 0U; i < len; i++) {
         buf[i] = bb_read(i < (uint8_t)(len - 1U));
     }
     bb_stop();
-    s_i2c_err = 0;
     return 1;
 }
 
 /* ---------------- 对外接口 ---------------- */
-int imu_whoami(void)
+static int mpu_whoami(void)
 {
     uint8_t w = 0U;
-    s_i2c_err = 0;
     if (!mpu_read_regs(REG_WHO_AM_I, &w, 1U)) { return -1; }
-    s_who = (int)w;
-    return s_who;
-}
-
-int imu_i2c_last_error(void) { return s_i2c_err; }
-
-int imu_i2c_scan(uint8_t *found, int max_n)
-{
-    int n = 0;
-    for (uint8_t a = 0x08U; a <= 0x77U; a++) {
-        bb_start();
-        int nack = bb_write((uint8_t)(a << 1));
-        bb_stop();
-        if (nack == 0) {
-            if (found != NULL && n < max_n) { found[n] = a; }
-            n++;
-        }
-        bb_delay();
-    }
-    if (n > 0) { s_i2c_err = 0; }
-    return n;
+    return (int)w;
 }
 
 bool imu_init(void)
@@ -232,16 +216,15 @@ bool imu_init(void)
     s_ok = false;
     state.ready = false;
     imu_zero_yaw();
-    s_who = -1;
 
     bb_init();
-    imu_i2c_recover();
+    i2c_recover();
 
-    int who = imu_whoami();
+    int who = mpu_whoami();
     if (who < 0) {
         /* 重试一次（首次上电模块可能未就绪）*/
-        imu_i2c_recover();
-        who = imu_whoami();
+        i2c_recover();
+        who = mpu_whoami();
     }
     if (who != 0x68 && who != 0x70) {
         return false;
@@ -295,6 +278,69 @@ void imu_set_mount(const mounting_t *m) {
 const mounting_t *imu_mount(void) { return have_mount ? &mount : NULL; }
 const inertial_t *imu_data(void) { return &state; }
 
+static bool store_calibration(void)
+{
+    cfg_imu_t *dst=&config_get()->imu_cal;
+    if(!have_mount || !state.ready || !s_ok) return false;
+    memset(dst,0,sizeof(*dst));
+    dst->magic=CFG_IMU_MAGIC;
+    memcpy(dst->up,state.mount.up,sizeof(dst->up));
+    memcpy(dst->forward,state.mount.forward,sizeof(dst->forward));
+    dst->gravity=state.gravity;
+    memcpy(dst->bias,state.bias,sizeof(dst->bias));
+    return config_save();
+}
+
+bool imu_restore_saved(void)
+{
+    const cfg_imu_t *src=&config_get()->imu_cal;
+    mounting_t saved,adjusted;
+    inertial_t probe={0};
+    float bias[3],mean[3],mag;
+    int32_t sum[3]={0,0,0};
+    if(!s_ok || src->magic!=CFG_IMU_MAGIC) {
+        state.ready=false;
+        have_mount=false;
+        return false;
+    }
+    memcpy(saved.up,src->up,sizeof(saved.up));
+    memcpy(saved.forward,src->forward,sizeof(saved.forward));
+    memcpy(bias,src->bias,sizeof(bias));
+    if(!inertial_restore(&probe,&saved,src->gravity,bias)) {
+        state.ready=false;
+        have_mount=false;
+        return false;
+    }
+    for(int n=0;n<16;n++) {
+        int16_t raw[6];
+        if(!imu_sample(raw)) {
+            state.ready=false;
+            have_mount=false;
+            return false;
+        }
+        for(int k=0;k<3;k++) sum[k]+=raw[k];
+        delay_ms(5);
+    }
+    for(int k=0;k<3;k++) {
+        mean[k]=(float)sum[k]/16.0f;
+    }
+    mag=sqrtf(mean[0]*mean[0]+mean[1]*mean[1]+mean[2]*mean[2]);
+    /* Keep the learned forward axis, but re-level it to the surface where the
+       car is resting now. Otherwise a small floor change leaks gravity into
+       body acceleration and the quiet detector can never engage. */
+    if(!isfinite(mag) || !inertial_relevel(&adjusted,&saved,mean) ||
+       !inertial_restore(&state,&adjusted,mag,bias)) {
+        state.ready=false;
+        have_mount=false;
+        return false;
+    }
+    mount=state.mount;
+    have_mount=true;
+    have_level=false;
+    last_sample=millis();
+    return true;
+}
+
 bool imu_setup(unsigned stage)
 {
     state.ready=false;
@@ -327,7 +373,14 @@ bool imu_setup(unsigned stage)
         return have_mount;
     }
     last_sample=millis();
-    return inertial_level(&state,&mount,mean,gyro);
+    if(!inertial_level(&state,&mount,mean,gyro)) return false;
+    if(stage==2) {
+        bool saved=store_calibration();
+        last_sample=millis();
+        log_printf(saved ? "[IMU] calibration saved to Flash\r\n"
+                         : "[IMU] calibration save failed\r\n");
+    }
+    return true;
 }
 
 void imu_poll(bool neutral) {
@@ -346,23 +399,3 @@ bool imu_ok(void) { return s_ok && state.ready && millis()-last_sample<=35; }
 void imu_zero_yaw(void) { state.yaw=0; }
 void imu_reset_pose(void) { inertial_zero(&state); }
 void imu_begin_leg(void) { inertial_begin(&state); }
-
-bool imu_read_accel(int16_t *ax, int16_t *ay, int16_t *az)
-{
-    if (!s_ok) { return false; }
-    uint8_t buf[6];
-    if (!mpu_read_regs(REG_ACCEL_XOUT_H, buf, 6U)) { return false; }
-    if (ax != NULL) { *ax = (int16_t)((uint16_t)(buf[0] << 8) | buf[1]); }
-    if (ay != NULL) { *ay = (int16_t)((uint16_t)(buf[2] << 8) | buf[3]); }
-    if (az != NULL) { *az = (int16_t)((uint16_t)(buf[4] << 8) | buf[5]); }
-    return true;
-}
-
-int16_t imu_temperature_c100(void)
-{
-    if (!s_ok) { return 0; }
-    uint8_t buf[2];
-    if (!mpu_read_regs(0x41U, buf, 2U)) { return 0; }
-    int16_t raw = (int16_t)((uint16_t)(buf[0] << 8) | buf[1]);
-    return (int16_t)(((int32_t)raw * 100) / 340 + 3653);
-}

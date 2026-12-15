@@ -10,6 +10,13 @@
  * from a requested motor RPM, never a position observation. */
 
 /* 运动速度 */
+typedef enum {
+    MOTION_NONE = 0,
+    MOTION_MOVE_X,
+    MOTION_MOVE_Y,
+    MOTION_TURN,
+} motion_kind_t;
+
 static approach_t s_profile;
 static float s_side_rpm;
 #define TURN_RPM      35
@@ -96,14 +103,9 @@ static int32_t s_pose_deg10;
 static int32_t s_hdg_ref;         /* 直线运动起始航向 0.1度 */
 static int32_t s_vx_mm_s;         /* IMU 车体速度 mm/s*/
 static int32_t s_vy_mm_s;
+static int32_t s_remaining_mm;
 
-/* ---- 遥测（console ms 命令）---- */
-int32_t g_motion_kind   = 0;
-int32_t g_motion_target = 0;
 int32_t g_motion_done   = 0;
-int32_t g_motion_remain_mm = 0;
-int32_t g_motion_spd    = 0;
-int32_t g_motion_valong = 0;
 bool g_motion_using_imu;
 bool g_motion_turn_timeout;
 bool g_motion_move_stalled;
@@ -156,13 +158,6 @@ void motion_get_pose(int32_t *x_mm, int32_t *y_mm, int32_t *deg10)
     if (deg10 != NULL) { *deg10 = s_pose_deg10; }
 }
 
-void motion_get_odom(int32_t *mm_x, int32_t *mm_y, int32_t *deg)
-{
-    if (mm_x != NULL) { *mm_x = g_pose_x_mm; }
-    if (mm_y != NULL) { *mm_y = g_pose_y_mm; }
-    if (deg  != NULL) { *deg  = s_pose_deg10 / 10; }
-}
-
 void motion_set_cal(int32_t kx, int32_t ky, int32_t kw)
 {
     if (kx > 0) { s_kx = kx; }
@@ -177,13 +172,12 @@ void motion_get_cal(int32_t *kx, int32_t *ky, int32_t *kw)
     if (kw != NULL) { *kw = s_kw; }
 }
 
-motion_kind_t motion_kind(void) { return s_kind; }
 bool motion_busy(void) { return s_kind != MOTION_NONE; }
+int32_t motion_remaining_mm(void) { return s_remaining_mm; }
 
 void motion_stop(void)
 {
     s_kind = MOTION_NONE;
-    g_motion_spd = 0;
     chassis_stop();
 }
 
@@ -239,8 +233,6 @@ void motion_move(int32_t mm_x, int32_t mm_y)
     s_last_move_y = s_start_y_mm;
     s_still_ms = 0;
     g_motion_move_stalled = false;
-    g_motion_kind = s_kind;
-    g_motion_target = s_target;
     g_motion_done = 0;
 }
 
@@ -254,10 +246,7 @@ void motion_turn(int32_t deg)
     s_last_turn_error = s_target * 100;
     s_turn_settle_ms = 0;
     s_turn_elapsed_ms = 0;
-    g_motion_kind = s_kind;
-    g_motion_target = s_target;
     g_motion_done = 0;
-    g_motion_spd = 0;
     g_motion_turn_timeout = false;
 }
 
@@ -270,8 +259,6 @@ static void update_turn(int32_t delta_mdeg, uint32_t elapsed_ms)
                    (error < 0 && s_last_turn_error > 0);
     s_last_turn_error = error;
     s_turn_elapsed_ms += elapsed_ms;
-    g_motion_spd = 0;
-
     if (s_turn_elapsed_ms >= TURN_TIMEOUT_MS) {
         g_motion_turn_timeout = true;
         motion_stop();
@@ -292,8 +279,7 @@ static void update_turn(int32_t delta_mdeg, uint32_t elapsed_ms)
         s_turn_settle_ms=TURN_SETTLE_MS;
         return;
     }
-    g_motion_spd=rpm*sign;
-    chassis_set_velocity(0,0,(int16_t)g_motion_spd);
+    chassis_set_velocity(0,0,(int16_t)(rpm*sign));
 }
 
 static void update_move(uint32_t elapsed_ms)
@@ -306,18 +292,15 @@ static void update_move(uint32_t elapsed_ms)
     int32_t cross_mm = (-dx * s + dy * c) / 1000;
     int32_t sign = s_target >= 0 ? 1 : -1;
     int32_t remain = (s_target - g_motion_done) * sign;
+    s_remaining_mm = remain;
 
     /* 把实测速度投影到同一条线，输出再转回当前车体系。 */
     c = motion_cos_d10(line_heading - s_pose_deg10);
     s = motion_sin_d10(line_heading - s_pose_deg10);
     int32_t along_speed = (s_vx_mm_s * c + s_vy_mm_s * s) / 1000 * sign;
     int32_t cross_speed = (-s_vx_mm_s * s + s_vy_mm_s * c) / 1000;
-    g_motion_remain_mm = remain;
-    g_motion_valong = along_speed;
-
     if (remain <= 0 || (remain <= 2 && abs32(cross_mm) <= 3 &&
         abs32(along_speed) <= 12 && abs32(cross_speed) <= 12)) {
-        g_motion_spd = 0;
         motion_stop();
         return;
     }
@@ -339,9 +322,9 @@ static void update_move(uint32_t elapsed_ms)
     int32_t side=motion_cross_correction(cross_mm,cross_speed);
     if(remain<=25) side=0;
     side = profile_slew(&s_side_rpm, side, elapsed_ms);
-    g_motion_spd = rpm * sign;
-    int16_t vx = (int16_t)((g_motion_spd * c - side * s) / 1000);
-    int16_t vy = (int16_t)((g_motion_spd * s + side * c) / 1000);
+    int32_t speed = rpm * sign;
+    int16_t vx = (int16_t)((speed * c - side * s) / 1000);
+    int16_t vy = (int16_t)((speed * s + side * c) / 1000);
     chassis_set_velocity(vx, vy, motion_heading_hold(s_hdg_ref));
 }
 

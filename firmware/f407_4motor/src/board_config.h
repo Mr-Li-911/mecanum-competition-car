@@ -15,9 +15,10 @@
  *    编码器3 PA2(TIM5_CH1) / PA3(TIM5_CH2)
  *    编码器4 PB6(TIM4_CH1) / PB7(TIM4_CH2)
  *
- *  控制台：USART1  PA9=TX / PA10=RX，115200 8N1
+ *  控制台/蓝牙：USART1  PA9=TX / PA10=RX，115200 8N1
  *  舵机：PE5/TIM9_CH1 云台，PB9/TIM11_CH1 载物台，PE6/TIM9_CH2 夹爪
- *  K230 预留：USART3 PD8/TX、PD9/RX，115200 8N1
+ *  K230：USART3 PD8=TX / PD9=RX，115200 8N1
+ *  X42S：UART4 PC10=TX / PC11=RX，115200 8N1（模块自动收发）
  *  心跳灯：PC13（低电平点亮）
  *
  * 控制方式（正反双向调速）：
@@ -39,36 +40,8 @@
 #define BOARD_UART_BAUD         115200U
 
 #define K230_UART_BAUD          115200U
-/* Field testing: inhibit legacy autorun and servo boot pulses, keep Flash intact. */
+/* 现场模式禁止上电自跑和云台启动脉冲；烧录、配置和手动能力不受影响。 */
 #define FIELD_TEST_BOOT         1
-
-#define UART_SEL_USART1         1
-#define UART_SEL_USART2         2
-#define UART_SEL_UART4          4
-
-#ifndef ZDT_UART_SEL
-#define ZDT_UART_SEL            UART_SEL_UART4        /* X42S 自动收发 RS485，PC10/PC11 */
-#endif
-#ifndef CONSOLE_UART_SEL
-#define CONSOLE_UART_SEL        UART_SEL_USART1       /* 调试控制台 PA9/PA10 */
-#endif
-
-#if (ZDT_UART_SEL != UART_SEL_USART1) && (ZDT_UART_SEL != UART_SEL_USART2) && (ZDT_UART_SEL != UART_SEL_UART4)
-#error "ZDT_UART_SEL 非法"
-#endif
-#if (CONSOLE_UART_SEL != UART_SEL_USART1) && (CONSOLE_UART_SEL != UART_SEL_USART2) && (CONSOLE_UART_SEL != UART_SEL_UART4)
-#error "CONSOLE_UART_SEL 非法"
-#endif
-#if ZDT_UART_SEL == CONSOLE_UART_SEL
-#error "ZDT_UART_SEL 与 CONSOLE_UART_SEL 不能相同"
-#endif
-
-#define RS485_DE_ENABLE         0
-#define RS485_DE_GPIO_PORT      GPIOB
-#define RS485_DE_GPIO_PIN       0U
-#define RS485_DE_GPIO_CLK_BIT   RCC_AHB1ENR_GPIOBEN
-#define RS485_DE_SETTLE_US      5U
-#define RS485_TX_GAP_US         100U
 
 /* ============================================================================
  * 2. 电机 / 编码器参数

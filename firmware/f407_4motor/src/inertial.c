@@ -1,4 +1,5 @@
 #include "inertial.h"
+#include "imu_mount.h"
 #include <math.h>
 #include <string.h>
 #include <stdlib.h>
@@ -32,7 +33,9 @@ bool inertial_mount(mounting_t *out,const float level[3],const float raised[3]) 
     float n[3];
     if(!gravity(level)||!gravity(raised)||!normal(m.up,level)||!normal(n,raised)) return false;
     float c=dot(n,m.up);
-    if(c<0.866025f || c>0.990268f || !horizontal(m.forward,n,m.up)) return false; /* 8..30 deg */
+    /* Accept 5..30 deg. Below 8 deg is a bench fallback for installations
+       that cannot be raised further; prefer 10..15 deg for best accuracy. */
+    if(c<0.866025f || c>0.996195f || !horizontal(m.forward,n,m.up)) return false;
     *out=m;
     return true;
 }
@@ -56,12 +59,57 @@ bool inertial_level(inertial_t *s,const mounting_t *m,const float level[3],const
          fabsf(dot(m->up,m->forward))<0.001f)) return false;
     if(!horizontal(next.mount.forward,m->forward,next.up)) return false;
     for(int i=0;i<3;i++) {
-        if(!(fabsf(bias[i])<=260)) return false;
+        if(!(fabsf(bias[i])<=IMU_GYRO_BIAS_LIMIT)) return false;
         next.mount.up[i]=next.up[i]; next.bias[i]=bias[i];
     }
     next.gravity=sqrtf(dot(level,level));
     next.ready=true;
     *s=next;
+    return true;
+}
+
+bool inertial_restore(inertial_t *s,const mounting_t *m,float gravity,const float bias[3]) {
+    inertial_t next={0};
+    float up[3],nu,nf;
+    if(!s) return false;
+    s->ready=false;
+    if(!m || !bias || !isfinite(gravity) || gravity<7400.0f || gravity>9000.0f) return false;
+    nu=sqrtf(dot(m->up,m->up));
+    nf=sqrtf(dot(m->forward,m->forward));
+    if(!isfinite(nu) || !isfinite(nf) || fabsf(nu-1.0f)>0.001f || fabsf(nf-1.0f)>0.001f)
+        return false;
+    if(!normal(up,m->up) || !horizontal(next.mount.forward,m->forward,up)) return false;
+    for(int i=0;i<3;i++) {
+        if(!isfinite(bias[i]) || fabsf(bias[i])>IMU_GYRO_BIAS_LIMIT) return false;
+        next.mount.up[i]=up[i];
+        next.up[i]=up[i];
+        next.bias[i]=bias[i];
+    }
+    next.gravity=gravity;
+    next.ready=true;
+    *s=next;
+    return true;
+}
+
+bool inertial_relevel(mounting_t *out,const mounting_t *saved,const float gravity[3]) {
+    float old_up[3],up[3],forward[3],nu,nf,mag,d;
+    if(!out || !saved || !gravity) return false;
+    nu=sqrtf(dot(saved->up,saved->up));
+    nf=sqrtf(dot(saved->forward,saved->forward));
+    if(!isfinite(nu) || !isfinite(nf) || fabsf(nu-1.0f)>0.001f || fabsf(nf-1.0f)>0.001f)
+        return false;
+    if(!normal(old_up,saved->up)) return false;
+    mag=sqrtf(dot(gravity,gravity));
+    if(!isfinite(mag) || mag<7400.0f || mag>9000.0f) return false;
+    for(int i=0;i<3;i++) up[i]=gravity[i]/mag;
+    if(dot(old_up,up)<0.996195f) return false; /* More than about 5 degrees away. */
+    d=dot(saved->forward,up);
+    for(int i=0;i<3;i++) forward[i]=saved->forward[i]-d*up[i];
+    if(!normal(forward,forward)) return false;
+    for(int i=0;i<3;i++) {
+        out->up[i]=up[i];
+        out->forward[i]=forward[i];
+    }
     return true;
 }
 

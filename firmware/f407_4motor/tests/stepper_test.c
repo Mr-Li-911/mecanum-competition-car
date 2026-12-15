@@ -19,9 +19,6 @@ static char status[256];
 cfg_t *config_get(void) { return &cfg; }
 uint32_t millis(void) { return tick; }
 uint32_t uart_rx_last_tick(uart_id_t id) { (void)id; return rx_tick; }
-void rs485_de_init(void) {}
-void zdt_link_tx_begin(void) {}
-void zdt_link_tx_end(void) {}
 void uart_init(uart_id_t id, uint32_t baud) { assert(id==ZDT_UART && baud==115200); }
 bool uart_read_byte(uart_id_t id, uint8_t *v)
 {

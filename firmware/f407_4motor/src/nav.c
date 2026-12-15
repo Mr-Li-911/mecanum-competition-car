@@ -65,41 +65,12 @@ static int32_t s_err_mm;
 static int32_t s_err_deg10;
 static uint32_t s_elapsed_ms;
 static uint32_t s_dwell_ms;
-static uint32_t s_dwell_cfg = 2000UL;
-
-/* 遥测：SWD / 上位机可读 */
-volatile uint8_t  g_nav_mode;
-volatile uint8_t  g_nav_phase;
-volatile uint8_t  g_nav_round;
-volatile uint8_t  g_nav_path_len;
-volatile uint8_t  g_nav_path_idx;
-volatile int32_t  g_nav_target_x_mm;
-volatile int32_t  g_nav_target_y_mm;
-volatile int32_t  g_nav_target_deg10;
-volatile int32_t  g_nav_err_mm;
-volatile int32_t  g_nav_err_deg10;
-volatile uint32_t g_nav_dwell_ms;
 
 static void stop_profile(void)
 {
     s_side_rpm = 0;
     s_profile = (approach_t){0};
     chassis_stop();
-}
-
-static void nav_sync(void)
-{
-    g_nav_mode = (uint8_t)s_mode;
-    g_nav_phase = (uint8_t)s_phase;
-    g_nav_round = 0;
-    g_nav_path_len = s_path_len;
-    g_nav_path_idx = s_path_idx;
-    g_nav_target_x_mm = s_target.x_mm;
-    g_nav_target_y_mm = s_target.y_mm;
-    g_nav_target_deg10 = s_target.deg10;
-    g_nav_err_mm = s_err_mm;
-    g_nav_err_deg10 = s_err_deg10;
-    g_nav_dwell_ms = s_dwell_ms;
 }
 
 /* ---------------- 数学 ---------------- */
@@ -161,14 +132,10 @@ void nav_init(void)
     s_err_deg10 = 0;
     s_elapsed_ms = 0;
     s_dwell_ms = 0;
-    nav_sync();
 }
 
 bool nav_busy(void) { return s_mode != NAV_IDLE; }
 nav_mode_t nav_mode(void) { return s_mode; }
-
-void nav_set_dwell(uint32_t ms) { s_dwell_cfg = ms; }
-uint32_t nav_get_dwell(void) { return s_dwell_cfg; }
 
 void nav_stop(void)
 {
@@ -390,7 +357,6 @@ void nav_update(uint32_t ms)
 {
     if (s_mode != NAV_IDLE && !g_motion_using_imu) nav_stop();
     if (s_mode == NAV_IDLE) {
-        nav_sync();
         return;
     }
 
@@ -399,7 +365,6 @@ void nav_update(uint32_t ms)
         stop_profile();
         s_dwell_ms = (s_dwell_ms <= ms) ? 0U : (s_dwell_ms - ms);
         if (s_dwell_ms == 0U) { finish_current(); }
-        nav_sync();
         return;
     }
 
@@ -440,7 +405,6 @@ void nav_update(uint32_t ms)
             s_phase=PH_SETTLE;
             s_settle_ms=SETTLE_MS;
         }
-        nav_sync();
         return;
     }
     stop_profile();
@@ -459,5 +423,4 @@ void nav_update(uint32_t ms)
             arrive_at_target();
         }
     }
-    nav_sync();
 }

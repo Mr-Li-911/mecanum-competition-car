@@ -9,15 +9,13 @@ public final class SurveyTest implements Survey.Port,Protocol.Lines.Sink {
     final Survey s=new Survey(this);
     final ArrayList<String> sent=new ArrayList<>();
     boolean busy;
-    int segments,stops,samples,raw;
+    int segments,stops;
     long now;
     Protocol.Leg last;
     public boolean send(String msg){if(busy)return false; sent.add(msg);return true;}
     public void log(Protocol.Leg v){segments++;last=v;}
-    public void log(Protocol.State v){samples++;}
     public void ended(String why){stops++;}
     public void received(Protocol.State v){s.accept(v,now);}
-    public void sample(String v){raw++;}
     public void leg(Protocol.Leg v){s.accept(v,now);}
     String tx(){return sent.get(sent.size()-1);}
     String state(String mode,int session,int seq,int n){
@@ -39,7 +37,16 @@ public final class SurveyTest implements Survey.Port,Protocol.Lines.Sink {
     void test()throws Exception{
         assert !s.press('L',now);
         feed("> ~?\n#I,104,0,8192,0,0,0,0\r\n#T,nonsense\n#L,1\n");
-        assert raw==1 && s.state==null;
+        assert s.state==null;
+        begin();
+        s.halt(now,"stop",true);
+        feed(state("OFF",0,0,0));
+        int before=sent.size();
+        assert s.requestZero(now);
+        s.pump(now);
+        assert sent.size()==before+1 && tx().equals("zero");
+        assert !s.busy();
+        stops=0;
         begin();
         assert s.press('F',now);
         assert tx().equals("~V12340001F19A");
@@ -54,18 +61,15 @@ public final class SurveyTest implements Survey.Port,Protocol.Lines.Sink {
         feed(report+report+state("REC",4660,2,1));
         assert segments==1 && last.x==5000 && last.tailX==14 && last.display().contains("500.0");
         assert last.values.split(",").length==Protocol.LEG.split(",").length;
-        assert s.state.values.split(",").length+1==Protocol.CSV.split(",").length;
-        assert s.state.tick==4294967290L && s.state.rate==55 && s.state.vy==-7;
+        assert s.state.rate==55 && s.state.vy==-7;
         RunFiles files=new RunFiles();
         File dir=Files.createTempDirectory("logs").toFile();
-        files.start(dir);files.sample(s.state,1);files.segment(last);files.close();
-        assert !files.failed() && dir.listFiles().length==2;
-        for(File f:dir.listFiles()){
-            List<String> rows=Files.readAllLines(f.toPath());
-            assert rows.size()==2 && rows.get(0).split(",").length==rows.get(1).split(",").length;
-            if(f.getName().endsWith("-legs.csv")) assert rows.get(1).equals(last.values);
-            Files.delete(f.toPath());
-        }
+        files.start(dir);files.segment(last);files.close();
+        File[] logs=dir.listFiles();
+        assert !files.failed() && logs.length==1 && logs[0].getName().endsWith("-legs.csv");
+        List<String> rows=Files.readAllLines(logs[0].toPath());
+        assert rows.size()==2 && rows.get(0).equals(Protocol.LEG) && rows.get(1).equals(last.values);
+        Files.delete(logs[0].toPath());
         Files.delete(dir.toPath());
         assert s.issue("~E",now);
         feed(state("END",4660,2,1).replace("OK","DONE"));

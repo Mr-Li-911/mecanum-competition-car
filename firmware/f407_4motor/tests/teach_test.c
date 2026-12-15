@@ -3,7 +3,6 @@
 #include "imu.h"
 #include "motion.h"
 #include "motor.h"
-#include "trial.h"
 #include "encoder.h"
 #include "stepper.h"
 #include "nav.h"
@@ -29,16 +28,13 @@ const inertial_t *imu_data(void){return &ins;}
 int32_t imu_rate_d10(void){return 0;}
 int32_t imu_yaw_d10(void){return 0;}
 void imu_begin_leg(void){ins.leg_ms=0;}
-int imu_whoami(void){return 104;}
-bool imu_sample(int16_t axes[6]){(void)axes;return false;}
 void motion_reset_pose(void){ins.x=ins.y=0;}
 bool nav_busy(void){return false;}
-bool trial_active(void){return false;}
 bool motion_busy(void){return false;}
 bool stepper_busy(void){return false;}
-int16_t motion_heading_hold(int32_t h){(void)h;return 0;}
 const speed_ctrl_t *speed_ctrl_get(uint8_t i){(void)i;return &ctrl;}
 bool speed_ctrl_is_enabled(void){return true;}
+void speed_ctrl_set_start_boost(bool enabled){(void)enabled;}
 int32_t encoder_get_rpm(uint8_t i){(void)i;return 0;}
 int16_t motor_get_duty(uint8_t i){(void)i;return 0;}
 void chassis_stop(void){vx=0;brakes++;}
@@ -64,12 +60,17 @@ static void send_axis(char d) {
 int main(void) {
     now=UINT32_MAX-150;
     teach_init();
-    teach_command("~A");assert(!teach_active());
-    arm();send_axis('F');tick(1,false);assert(vx);
+    ins.ready=true;
+    teach_mark_restored();
+    teach_command("~?");
+    assert(strstr(last,",1,0,0,0,READY"));
+    teach_command("~A");assert(teach_active());teach_stop("STOP");assert(!teach_active());
+    arm();send_axis('F');assert(strstr(last,",F,32,"));tick(1,false);assert(vx);
     tick(399,false);assert(!vx && !teach_active());
     send_axis('F');assert(!teach_active());
     arm();send_axis('F');tick(10,false);teach_command("~V00000001F100");assert(!vx&&!teach_active());
-    arm();send_axis('F');tick(10,false);ins.ready=false;tick(1,false);assert(!vx&&!teach_active());
+    arm();send_axis('F');tick(10,false);ins.ready=false;tick(1,false);
+    assert(vx&&teach_active());teach_stop("STOP");ins.ready=true;
     arm();send_axis('F');tick(1,false);
     for(int i=1;i<=8;i++){ins.x=10*i;tick(100,false);send_axis('F');}
     int b=brakes;send_axis('S');assert(!vx&&brakes>b);
@@ -77,8 +78,12 @@ int main(void) {
     assert(strstr(leg,",1,F,801,") && strstr(leg,",800,0,0,800,0,"));
     teach_command("~E");assert(strstr(last,"DONE")&&!teach_active());
     send_axis('F');assert(!vx);
-    arm();send_axis('F');tick(1,false);ins.y=16;tick(10,false);
-    assert(!vx&&!teach_active());
+    arm();send_axis('F');tick(1,false);ins.y=16;ins.yaw=1000;tick(10,false);
+    assert(vx&&teach_active());
+    ins.x=-200;tick(10,false);assert(vx&&teach_active());
+    for(int i=0;i<300;i++){tick(100,false);send_axis('F');}
+    assert(vx&&teach_active());
+    teach_stop("STOP");
     arm();send_axis('F');tick(1,false);teach_stop("STOP");assert(!vx&&!teach_active());
-    puts("PASS: survey, segment export, immediate brake, malformed/stale commands, IMU loss, timeout, lateral guard");
+    puts("PASS: survey, segment export, immediate brake, malformed frames, link timeout, raw manual mode");
 }

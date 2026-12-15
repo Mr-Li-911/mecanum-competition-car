@@ -1,45 +1,57 @@
 package org.mecanum.routepad;
 
-import java.io.*;
+import java.io.BufferedWriter;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
 
-/** Both logs survive a lost link. The high-rate file is buffered between legs. */
+/** 每次测线只保存一份路段 CSV；已发布路段逐条落盘。 */
 final class RunFiles {
-    private BufferedWriter samples,legs;
+    private BufferedWriter legs;
     private boolean failed;
-    private static BufferedWriter open(File dir,String name,String header)throws IOException{
-        File f=new File(dir,name);
-        if(!f.createNewFile()) throw new IOException("duplicate");
-        BufferedWriter w=new BufferedWriter(new OutputStreamWriter(new FileOutputStream(f),StandardCharsets.UTF_8));
-        try {w.write(header+"\n");w.flush();return w;}
-        catch(IOException ex){w.close();throw ex;}
-    }
-    void start(File dir)throws IOException {
+
+    void start(File directory) throws IOException {
         close();
-        failed=false;
-        String id=new SimpleDateFormat("yyyyMMdd-HHmmss-SSS",Locale.US).format(new Date());
-        try{
-            samples=open(dir,id+"-live.csv",Protocol.CSV);
-            legs=open(dir,id+"-legs.csv",Protocol.LEG);
-        }catch(IOException ex){close();throw ex;}
+        failed = false;
+        String id = new SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(new Date());
+        File file = new File(directory, id + "-legs.csv");
+        if (!file.createNewFile()) throw new IOException("duplicate log name");
+        BufferedWriter writer = new BufferedWriter(
+                new OutputStreamWriter(new FileOutputStream(file), StandardCharsets.UTF_8));
+        try {
+            writer.write(Protocol.LEG + "\n");
+            writer.flush();
+        } catch (IOException error) {
+            writer.close();
+            throw error;
+        }
+        legs = writer;
     }
-    void sample(Protocol.State state,long now) {
-        if(samples==null) return;
-        try {samples.write(now+","+state.values+"\n");if(!state.mode.equals("MOVE")) samples.flush();}
-        catch(IOException e){failed=true;}
-    }
+
     void segment(Protocol.Leg leg) {
-        if(legs==null) return;
-        try {legs.write(leg.values+"\n");legs.flush();samples.flush();}
-        catch(IOException e){failed=true;}
+        if (legs == null) return;
+        try {
+            legs.write(leg.values + "\n");
+            legs.flush();
+        } catch (IOException error) {
+            failed = true;
+        }
     }
-    boolean failed(){return failed;}
-    void close(){
-        for(BufferedWriter w:new BufferedWriter[]{samples,legs})
-            if(w!=null) try{w.close();}catch(IOException e){failed=true;}
-        samples=legs=null;
+
+    boolean failed() { return failed; }
+
+    void close() {
+        if (legs == null) return;
+        try {
+            legs.close();
+        } catch (IOException error) {
+            failed = true;
+        }
+        legs = null;
     }
 }

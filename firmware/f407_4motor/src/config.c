@@ -25,7 +25,7 @@
 static cfg_t s_cfg;
 
 /* ------------------------------------------------------------------ 工具 */
-static uint32_t calc_crc(const cfg_t *c, size_t n)
+static uint32_t calc_crc(const void *c, size_t n)
 {
     const uint8_t *p = (const uint8_t *)c;
 
@@ -109,12 +109,16 @@ static void extension_defaults(void)
     s_cfg.wheel_ki100 = 50;
     memset(s_cfg.up_q14, 0, sizeof(s_cfg.up_q14));
     memset(s_cfg.gyro_bias, 0, sizeof(s_cfg.gyro_bias));
+    memset(&s_cfg.imu_cal, 0, sizeof(s_cfg.imu_cal));
     s_cfg.step_limit_ma = 0;
 }
 
 _Static_assert(offsetof(cfg_t, ext_version) == 280, "legacy Flash layout");
 
 _Static_assert(offsetof(cfg_t, servo) == 344, "v1.1 Flash layout");
+_Static_assert(sizeof(cfg_imu_t) == 48, "IMU calibration size");
+_Static_assert(offsetof(cfg_t, imu_cal) == offsetof(cfg_t, servo_crc) + sizeof(uint32_t),
+               "IMU calibration must append to the existing Flash prefix");
 
 static void servo_defaults(void)
 {
@@ -164,6 +168,9 @@ bool config_load(void)
     if (src->ext_version != 1 || src->ext_crc != calc_crc(src, offsetof(cfg_t, ext_crc)) ||
         !profile_valid(&src->profile)) extension_defaults();
     if (!servo_config_valid(src)) servo_defaults();
+    if (src->imu_cal.magic != CFG_IMU_MAGIC ||
+        src->imu_cal.crc != calc_crc(&src->imu_cal, offsetof(cfg_imu_t, crc)))
+        memset(&s_cfg.imu_cal, 0, sizeof(s_cfg.imu_cal));
     return true;
 }
 
@@ -175,6 +182,7 @@ bool config_save(void)
     s_cfg.ext_crc = calc_crc(&s_cfg, offsetof(cfg_t, ext_crc));
 
     s_cfg.servo_crc = calc_crc(&s_cfg, offsetof(cfg_t, servo_crc));
+    s_cfg.imu_cal.crc = calc_crc(&s_cfg.imu_cal, offsetof(cfg_imu_t, crc));
 
     /* 内容没变就不写，省 Flash 寿命 */
     const cfg_t *cur = (const cfg_t *)CFG_FLASH_ADDR;

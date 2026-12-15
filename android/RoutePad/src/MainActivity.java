@@ -21,13 +21,13 @@ public final class MainActivity extends Activity implements BleLink.Listener,Sur
     private final BleLink link=new BleLink(this);
     private final Survey survey=new Survey(this);
     private final RunFiles files=new RunFiles();
-    private final ArrayList<String> history=new ArrayList<>();
-    private final TextView[] gears=new TextView[3],keys=new TextView[6];
-    private TextView connect,cal,save,record,status,feedback,x,y,h,vector,imu,live,info,leg;
-    private Trace trace;
+    private final TextView[] gears=new TextView[3];
+    private final HoldKey[] keys=new HoldKey[6];
+    private TextView connect,cal,save,record,zeroButton,status,feedback,x,y,h,vector,imu,live,leg;
     private boolean resumed;
     private long start,rendered;
-    private String exporting,reason="等待连接",raw="等待采样";
+    private int segments;
+    private String exporting,reason="等待连接";
     private ScanCallback scanner;
     private BluetoothLeScanner radio;
     private AlertDialog results;
@@ -41,6 +41,8 @@ public final class MainActivity extends Activity implements BleLink.Listener,Sur
         TextView t=new TextView(this);
         t.setGravity(Gravity.CENTER);t.setTextColor(color);t.setTextSize(sp);t.setText(text);
         t.setIncludeFontPadding(false);
+        t.setTextIsSelectable(false);t.setLongClickable(false);t.setCursorVisible(false);
+        t.setHapticFeedbackEnabled(false);
         if(bold)t.setTypeface(Typeface.DEFAULT_BOLD);
         return t;
     }
@@ -72,6 +74,7 @@ public final class MainActivity extends Activity implements BleLink.Listener,Sur
     }
     @Override public void onCreate(Bundle saved){
         super.onCreate(saved);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);
         LinearLayout root=group(false);root.setBackgroundColor(BG);root.setPadding(dp(10),dp(5),dp(10),dp(7));
         LinearLayout top=group(true);
@@ -89,20 +92,19 @@ public final class MainActivity extends Activity implements BleLink.Listener,Sur
         row(body,live=label("速度  —     角速度  —",13,WHITE,false),26);
         row(body,vector=label("四轮 RPM  —",12,DIM,false),22);
         row(body,imu=label("连接后检查侧装 IMU",12,AMBER,false),22);
-        trace=new Trace(this);trace.setBackground(box(CARD));
-        row(body,trace,126);
-        row(body,info=label("",12,DIM,false),38);
         scroll.addView(body,new ScrollView.LayoutParams(-1,-2));row(root,scroll,0);
         row(root,leg=label("每次松手后停稳，记录一个路段",13,DIM,false),29);
         LinearLayout rec=group(true);
         feedback=label("尚未记录",14,DIM,true);
         cell(rec,feedback,1);
+        zeroButton=button("清零",WHITE,CARD,v->zeroPose());
+        zeroButton.setTextSize(13);cell(rec,zeroButton,.62f);
         record=button("开始测线",BG,TEAL,v->record());cell(rec,record,1);
         row(root,rec,48);
         LinearLayout speed=group(true);
         for(int k=0;k<3;k++){
             final int gear=k+1;
-            gears[k]=button(new String[]{"精调  10","慢速  17","常速  24"}[k],DIM,CARD,v->{
+            gears[k]=button(new String[]{"精调  32","中速  64","高速  96"}[k],DIM,CARD,v->{
                 if(!survey.holding()){survey.gear=gear;paintGear();}
             });
             gears[k].setTextSize(13);cell(speed,gears[k],1);
@@ -117,8 +119,11 @@ public final class MainActivity extends Activity implements BleLink.Listener,Sur
                 int i=r*3+col;
                 final char d="QFEL R B ".charAt(i);
                 if(d==' '){cell(l,label(labels[i],12,DIM,false),1);continue;}
-                TextView b=keys[index++]=label(labels[i],16,WHITE,true);
+                HoldKey b=keys[index++]=new HoldKey(this);
+                b.setLabel(labels[i]);
+                b.setTextColor(WHITE);
                 b.setBackground(box(KEY));
+                b.setOnLongClickListener(view->true);
                 b.setOnTouchListener((view,e)->{
                     int a=e.getActionMasked();
                     if(a==MotionEvent.ACTION_DOWN) {
@@ -151,7 +156,7 @@ public final class MainActivity extends Activity implements BleLink.Listener,Sur
         }
     }
     private void clearKeys(){
-        for(TextView key:keys) {key.setTextColor(WHITE);key.setBackground(box(KEY));}
+        for(HoldKey key:keys) {key.setTextColor(WHITE);key.setBackground(box(KEY));}
     }
     private void release(){
         if(survey.holding()){survey.release(now());clearKeys();}
@@ -170,7 +175,7 @@ public final class MainActivity extends Activity implements BleLink.Listener,Sur
         if(!survey.canStart(t)) {note("请先完成三步标定并保持静止");return;}
         try{files.start(getFilesDir());}catch(IOException e){note("无法创建日志");return;}
         if(!survey.issue("~A",t)){files.close();note("串口正忙，稍后重试");return;}
-        start=t;history.clear();trace.clear();
+        start=t;segments=0;
         leg.setText("按住一个方向，松手即制动");leg.setTextColor(DIM);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         render();
@@ -183,12 +188,22 @@ public final class MainActivity extends Activity implements BleLink.Listener,Sur
                 else note("主控未就绪，请稍后再试");
             }).setNegativeButton("取消",null).show();
     }
-    private static String message(String code){
+    private void zeroPose(){
+        if(survey.requestZero(now())) note("位姿清零中，请等状态刷新");
+        else note("请先结束测线，并等实时数据恢复");
+    }
+    private static String message(Protocol.State v){
+        String code=v.result;
+        if(v.ready && (code.equals("READY")||code.equals("IDLE")))
+            return "标定已就绪，点击【开始测线】后方向键可用";
+        if(code.equals("OFF"))
+            return "手动模式已就绪，点击【开始测线】后方向键可用";
+        if(!v.ready && (code.equals("READY")||code.equals("IDLE")))
+            return "IMU 姿态未恢复，请将车放平停稳";
         switch(code){
             case "LEVEL":return "水平已采集，下一步只垫高车头";
             case "TILT":return "方向已识别，下一步放平复测";
             case "CAL_ERR":return "标定失败，请检查静止状态和姿态";
-            case "READY":return "标定完成，保持静止后可测线";
             case "LINK":case "STALE":return "通信超时，已制动";
             case "IMU":return "IMU 异常，重新标定";
             case "IDLE":return "请依次标定水平、抬头、放平";
@@ -210,27 +225,27 @@ public final class MainActivity extends Activity implements BleLink.Listener,Sur
         record.setEnabled(neutral || (online && survey.canStart(t)));
         record.setAlpha(record.isEnabled()?1:.48f);
         record.setBackground(box(rec?AMBER:TEAL));
-        for(TextView b:keys)b.setAlpha((neutral||survey.holding())&&fresh?1:.38f);
+        zeroButton.setEnabled(online && fresh && !busy && !rec);
+        zeroButton.setAlpha(zeroButton.isEnabled()?1:.42f);
+        for(HoldKey b:keys)b.setAlpha((neutral||survey.holding())&&fresh?1:.38f);
         String desc=reason;
         if(rec) desc=survey.holding()?"测量中  ·  松手即制动":neutral?"已停稳  ·  按住方向键行驶":"制动中  ·  等待停稳和分段数据";
         else if(online && !fresh && !busy) desc="等待 STM32 数据，请检查连接和固件";
-        else if(fresh && !busy) desc=v.recording()?"存在其他会话，请先急停":message(v.result);
+        else if(fresh && !busy) desc=v.recording()?"存在其他会话，请先急停":message(v);
         status.setText(desc);status.setTextColor(fresh && v.ready?TEAL:AMBER);
         long sec=(t-start)/1000;
-        feedback.setText(rec?String.format(Locale.US,"%02d:%02d   ·   %d 段",sec/60,sec%60,history.size()):
-            history.isEmpty()?"尚未记录":history.size()+" 段已记录");
+        feedback.setText(rec?String.format(Locale.US,"%02d:%02d   ·   %d 段",sec/60,sec%60,segments):
+            segments==0?"尚未记录":segments+" 段已记录");
         if(!fresh){
             x.setText("—");y.setText("—");h.setText("—");vector.setText("四轮 RPM  —");
-            live.setText("速度  —     角速度  —");imu.setText("IMU  ·  无实时数据");info.setText("");
+            live.setText("速度  —     角速度  —");imu.setText("IMU  ·  无实时数据");
             return;
         }
         x.setText(String.valueOf(v.x));y.setText(String.valueOf(v.y));h.setText(String.format(Locale.US,"%.1f",v.h*.1));
         live.setText(String.format(Locale.US,"速度  %d / %d mm/s     角速度  %.1f°/s",v.vx,v.vy,v.rate*.1));
         vector.setText("左前 / 右前 / 右后 / 左后    "+v.wheels+" RPM");
         imu.setTextColor(v.ready?TEAL:AMBER);
-        imu.setText(v.ready?"IMU  ·  竖直向量 ×1000    "+v.gravity:raw);
-        info.setText(rec?"车体加速度    "+v.ax+" / "+v.ay+" mm/s²    ·    仅 IMU 估算":
-            raw+"\n转速档位为平移 RPM，转向为 6 / 9 / 12");
+        imu.setText(v.ready?"IMU 已就绪  ·  仅 IMU 估算位姿":"IMU 姿态未恢复，请将车放平停稳");
     }
     private final Runnable tick=new Runnable(){
         @Override public void run(){
@@ -247,23 +262,15 @@ public final class MainActivity extends Activity implements BleLink.Listener,Sur
     @Override public void opened(){reason="正在读取主控";survey.pump(now());render();}
     @Override public void writable(){if(resumed||survey.busy())survey.pump(now());}
     @Override public void closed(String why){
-        survey.disconnected(why);reason=why;raw="等待采样";clearKeys();render();
+        survey.disconnected(why);reason=why;clearKeys();render();
     }
     @Override public void received(Protocol.State value){
         survey.accept(value,now());render();
     }
     @Override public void leg(Protocol.Leg l){survey.accept(l,now());}
-    @Override public void sample(String line){
-        String[] p=line.split(",");
-        if(p.length!=8)return;
-        int id=Integer.parseInt(p[1]);
-        double a=Double.parseDouble(p[2]),b=Double.parseDouble(p[3]),c=Double.parseDouble(p[4]);
-        raw=id<0?"IMU 无响应":String.format(Locale.US,"ID %02X  ·  %.3f g   ·   %.0f / %.0f / %.0f",id,Math.sqrt(a*a+b*b+c*c)/8192,a,b,c);
-    }
-    @Override public void log(Protocol.State s){files.sample(s,now()-start);trace.add(s);}
     @Override public void log(Protocol.Leg l){
         files.segment(l);
-        history.add(l.display());leg.setText(l.display());leg.setTextColor(l.check?AMBER:TEAL);
+        segments++;leg.setText(l.display());leg.setTextColor(l.check?AMBER:TEAL);
     }
     @Override public void ended(String why){
         files.close();clearKeys();getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);

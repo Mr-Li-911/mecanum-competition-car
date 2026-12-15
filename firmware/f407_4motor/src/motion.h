@@ -13,13 +13,6 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-typedef enum {
-    MOTION_NONE = 0,
-    MOTION_MOVE_X,      /* 沿车头方向平移（定距） */
-    MOTION_MOVE_Y,      /* 沿车左方向平移（定距） */
-    MOTION_TURN,        /* 原地转（定角） */
-} motion_kind_t;
-
 void motion_init(void);
 
 /** 定距/定角（车体坐标系，相对当前姿态） */
@@ -36,22 +29,19 @@ void motion_stop(void);
 void motion_get_pose(int32_t *x_mm, int32_t *y_mm, int32_t *deg10);
 void motion_reset_pose(void);
 
-/** 兼容旧接口：返回整数度 */
-void motion_get_odom(int32_t *mm_x, int32_t *mm_y, int32_t *deg);
-
 /** 标定系数（x1000） */
 void motion_set_cal(int32_t kx, int32_t ky, int32_t kw);
 void motion_get_cal(int32_t *kx, int32_t *ky, int32_t *kw);
 
 float motion_translation_scale(int32_t cos1000, int32_t sin1000);
 float motion_turn_scale(void);
-motion_kind_t motion_kind(void);
 
-extern int32_t g_motion_kind, g_motion_target, g_motion_done;
-extern int32_t g_motion_remain_mm, g_motion_spd, g_motion_valong;
+/** 最近一次定距/定角结果，供状态查询与回归验证。 */
+extern int32_t g_motion_done;
 extern bool g_motion_using_imu;
 extern bool g_motion_turn_timeout;
 extern bool g_motion_move_stalled;
+int32_t motion_remaining_mm(void);
 
 
 /** 平移时的航向 / 横向偏差反馈，返回限幅后的 RPM 指令。 */

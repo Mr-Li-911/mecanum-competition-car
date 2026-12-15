@@ -6,6 +6,7 @@
  *   - 是否上电自动跑
  *   - 是否循环跑
  *   - 路径点（最多 16 个）
+ *   - 最近一次成功的 IMU 安装方向与陀螺仪零偏
  *
  * Flash 地址：0x080E0000（扇区 11，128KB）。
  */
@@ -19,6 +20,14 @@
 
 #define CFG_MAX_POINTS   16
 #define CFG_MAGIC        0x314E4156UL   /* 'VAN1' */
+#define CFG_IMU_MAGIC    0x314D5549UL   /* 'IUM1' */
+
+/** Appended after the servo block so earlier configuration bytes stay readable. */
+typedef struct {
+    uint32_t magic;
+    float up[3], forward[3], gravity, bias[3];
+    uint32_t crc;
+} cfg_imu_t;
 
 typedef struct {
     int32_t x_mm;
@@ -48,6 +57,7 @@ typedef struct {
     servo_limits_t servo[SERVO_COUNT];
     int16_t gimbal_boot_deg;
     uint32_t servo_crc;
+    cfg_imu_t imu_cal;
 } cfg_t;
 
 /** 从 Flash 读取；magic/crc 不对则填默认值并返回 false */

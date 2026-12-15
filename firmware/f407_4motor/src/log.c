@@ -3,8 +3,6 @@
  */
 #include <stdarg.h>
 #include <stdio.h>
-#include <string.h>
-
 #include "board_config.h"
 #include "uart.h"
 #include "log.h"
@@ -37,38 +35,6 @@ void log_printf(const char *fmt, ...)
     }
     if ((size_t)n >= sizeof(buf)) {
         n = (int)(sizeof(buf) - 1U);    /* 截断保护 */
-    }
-    log_raw(buf, (uint32_t)n);
-}
-
-void log_hex(const char *tag, const uint8_t *data, uint16_t len)
-{
-    char buf[LOG_LINE_BUF];
-    size_t n = 0U;
-
-    if (data == NULL) {
-        return;
-    }
-
-    if (tag != NULL) {
-        size_t tag_len = strlen(tag);
-        if (tag_len >= sizeof(buf) - 4U) {
-            tag_len = sizeof(buf) - 4U;
-        }
-        memcpy(buf, tag, tag_len);
-        n = tag_len;
-    }
-
-    for (uint16_t i = 0U; i < len; i++) {
-        if (n + 8U >= sizeof(buf)) {
-            break;                      /* 行太长时截断，避免溢出 */
-        }
-        n += (size_t)snprintf(&buf[n], sizeof(buf) - n, " %02X", (unsigned)data[i]);
-    }
-
-    if (n + 2U < sizeof(buf)) {
-        buf[n++] = '\r';
-        buf[n++] = '\n';
     }
     log_raw(buf, (uint32_t)n);
 }

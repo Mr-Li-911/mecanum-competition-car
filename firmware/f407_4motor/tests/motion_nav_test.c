@@ -6,8 +6,6 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
-#include "trial.h"
-
 #include "chassis.h"
 #include "encoder.h"
 #include "imu.h"
@@ -64,7 +62,6 @@ static void tick(int x, int y, int w, int yaw_cd)
     }
     motion_update(50);
     now+=50;
-    trial_tick();
     nav_update(50);
 }
 
@@ -175,7 +172,7 @@ static void final_six_mm(int sign)
     for (int i = 0; i < 196; ++i) { tick(sign * 50, 0, 0, 0); }
     for (int i = 0; i < 34; ++i) { tick(sign * 5, 0, 0, 0); }
     for (int i = 0; i < 20; ++i) { tick(0, 0, 0, 0); }
-    assert(motion_busy() && g_motion_remain_mm == 6 && vx * sign == 8);
+    assert(motion_busy() && motion_remaining_mm() == 6 && vx * sign == 8);
     tick(sign * 30, 0, 0, 0);
     settle();
     assert(!motion_busy() && !g_motion_move_stalled && vx == 0);
@@ -191,7 +188,7 @@ static void automatic_braking(void)
         reset();
         motion_move(sign*1000,0);
         for(int i=0;i<97;i++) tick(sign*50,0,0,0);
-        assert(g_motion_remain_mm==30 && !motion_busy() && !vx);
+        assert(motion_remaining_mm()==30 && !motion_busy() && !vx);
         tick(sign*215,0,0,0);  /* residual travel past target */
         for(int i=0;i<20;i++) {tick(0,0,0,0);assert(!vx && !vy && !wz);}
         reset();
@@ -259,53 +256,9 @@ static int travel_profile(float distance, int cap)
     return peak;
 }
 
-static void supervised_trial(void)
-{
-    reset();
-    now=UINT32_MAX-150;
-    tick(0,0,0,0);
-    int old=profile_config.move_rpm;
-    assert(!trial_begin('X',200));
-    trial_ping();
-    assert(!trial_begin('A',200) && !trial_begin('T',181) && !trial_begin('X',0));
-    assert(trial_begin('X',200) && profile_config.move_rpm<=48);
-    for(int i=0;i<8;i++) tick(0,0,0,0);
-    assert(trial_active());
-    tick(0,0,0,0);
-    assert(!trial_active() && !vx && !vy && !wz && strstr(report,"LINK"));
-    assert(profile_config.move_rpm==old && !trial_begin('X',200));
-    trial_ping();
-    assert(trial_begin('X',200));
-    tick(0,50,0,0);
-    assert(!trial_active() && strstr(report,"OFF_LINE") && !vx && !vy && !wz);
-    trial_ping();
-    assert(trial_begin('Y',-150));
-    gyro_connected=false;
-    tick(0,0,0,0);
-    assert(!trial_active() && strstr(report,"IMU") && !vx && !vy && !wz);
-    reset();
-    tick(0,0,0,0);
-    trial_ping();
-    assert(trial_begin('T',90));
-    for(int i=0;i<102 && trial_active();i++) {
-        if(i%2==0) trial_ping();
-        tick(0,0,0,i<90?100:0);
-    }
-    assert(!trial_active() && strstr(report,"DONE") && !vx && !vy && !wz);
-    trial_ping();
-    assert(trial_begin('X',200));
-    for(int i=0;i<38 && trial_active();i++) {
-        if(i%2==0) trial_ping();
-        tick(i<20?50:0,0,0,0);
-    }
-    assert(!trial_active() && strstr(report,"DONE") && !vx && !vy && !wz);
-    puts("PASS: supervised X/T, link timeout, timer wrap, deviation and IMU dropout");
-}
-
 int main(void)
 {
     automatic_braking();
-    supervised_trial();
     for (int sign = -1; sign <= 1; sign += 2) {
         relative_turn(sign * 90, true);
         relative_turn(sign * 360, true);

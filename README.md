@@ -1,71 +1,106 @@
-# 工训智能搬运小车
+# 工训智能搬运小车 · 核心版 1.5.0
 
-[![离线检查](https://github.com/xingxue-ux/mecanum-competition-car/actions/workflows/checks.yml/badge.svg)](https://github.com/xingxue-ux/mecanum-competition-car/actions/workflows/checks.yml)
-[![License](https://img.shields.io/badge/license-GPL--3.0--only-blue)](LICENSE)
+四轮麦克纳姆底盘的完整比赛能力，收敛为一套直接的控制骨架：
 
-**本分支为 v1.4.0-survey 离线候选版，尚未烧录。** [侧装 IMU 标定、Android 麦轮测线与停车验证](docs/imu-survey.md) · [Android 源码](android/RoutePad) · [测线汇总工具](tools/route_report.py)。本版只用 IMU 估算位姿，编码器用于轮速和停稳检查。新 IMU 需在每次上电后标定。手机记录不回放。
+- **STM32F407**：四路 PWM、四路编码器、50 ms 轮速 PI、麦轮运动学。
+- **姿态与定位**：MPU-6050、侧装 IMU 三步标定（`~0/~1/~2`）、Flash 持久化、静止自动找回水平。
+- **运动**：`G/T` 相对定距定角，`goto` 绝对定位，路径点执行、停留、预测制动与失速停车。
+- **执行机构**：三路舵机（含本地 50 Hz S 曲线）、X42S 丝杆（限流、到位、失步/通信故障保护与续行）、K230 串口协议。
+- **任务**：扫码任务码解析、1296 组合法性校验、24 步取放顺序预览。当前固件提供各执行能力与协议，`qr plan` 只预览，不是无人值守的整场取放总控。
+- **RoutePad**：Android 蓝牙遥控、实时位姿、三步标定、六向按住行驶/松手制动、分段测线、CSV 导出。
+- **ESP32-S3**：OV2640 扫码，可同时作为 STM32 的 BLE UART 桥。
 
-四轮麦克纳姆底盘的 STM32F407 固件、ESP32-S3 蓝牙扫码程序和上位机调试工具。上一轮实车基线为 `v1.3.3-field`，新增 J1 云台本地 50 Hz S 曲线斜坡并完成上下行实车验证。X42S 正向脉冲已由现场目视确认下降，但第二次 5 mm 试验出现 `RS485_OR_ACK` 未闭环，机械零位、真实行程和带载能力仍待实测。底盘低速 `trial` 未正常到点，实测位移大于里程计且存在横偏，正在排查机械负载与标定；自动取放、码垛与整场连续运行仍在开发。
+本轮删掉的是旁路而不是比赛能力：旧桌面 GUI、独立摄像头预览/截图、IMU 回放、旧路线净距脚本、PC 舵机斜坡调试器、`trial` 带外监控、只供台架使用的 duty/符号命令、原厂片内兼容字段和重复状态。Flash 参数布局与已有标定保持逐字节兼容。
 
-**接手调试请先读 [交接文档](docs/handover.md)、[12 月 15 日全天调试日志](docs/2026-12-15-debug-log.md) 和 [X42S 丝杆联调日志](docs/2026-12-15-x42s.md)。** 升降通信异常和机械标定仍未闭环，整场自动取放尚未验收。
+## 结构
 
-[实车问题](https://github.com/xingxue-ux/mecanum-competition-car/issues/new?template=field-test.yml) · [软件问题或建议](https://github.com/xingxue-ux/mecanum-competition-car/issues/new?template=software.yml) · [提交 PR](CONTRIBUTING.md) · [现场调试和已知问题](docs/field-notes.md)
+```text
+firmware/f407_4motor/
+  src/main.c              启动、50 ms 控制时基、IMU 失效保护
+  src/console.c           串口/BLE 命令适配层
+  src/config.c            Flash 参数与 IMU 标定
+  src/motor.c encoder.c   四路 PWM / 编码器
+  src/speed_ctrl.c        轮速 PI
+  src/chassis.c           麦轮正逆运动学
+  src/imu.c inertial.c    采样、姿态、速度与位置估计
+  src/profile.c motion.c  制动规划、在线点执行
+  src/nav.c               绝对导航与路径
+  src/teach.c             RoutePad 分段测线协议
+  src/servo.c servo_pwm.c 三路舵机与本地平滑
+  src/stepper.c           X42S 状态机
+  src/k230.c competition.c task_code.c  视觉与任务码
+android/RoutePad/         Android 源码，无 Gradle/第三方运行库
+esp32/qr_bridge/          ESP-IDF 5.3.2 工程
+tools/                    命令行 BLE、路段汇总、离线回归
+```
 
-## 从哪开始看
+## 离线检查与构建
 
-| 模块 | 入口 |
-|---|---|
-| STM32 控制与命令 | [主循环](firmware/f407_4motor/src/main.c)、[串口命令](firmware/f407_4motor/src/console.c)、[单段保护](firmware/f407_4motor/src/trial.c) |
-| 里程与航向 | [运动控制](firmware/f407_4motor/src/motion.c)、[梯形速度规划](firmware/f407_4motor/src/profile.c)、[IMU](firmware/f407_4motor/src/imu.c) |
-| 取放和视觉 | [舵机](firmware/f407_4motor/src/servo.c)、[X42S](firmware/f407_4motor/src/stepper.c)、[K230 协议](firmware/f407_4motor/src/k230.c)、[任务预览](firmware/f407_4motor/src/competition.c) |
-| ESP32-S3 | [蓝牙串口](esp32/qr_bridge/main/ble.c)、[OV2640 扫码](esp32/qr_bridge/main/scan.c) |
-| 调试工具 | [单段监控](tools/field_trial.py)、[路线净距估算](tools/check_field.py)、[本地舵机斜坡](tools/gimbal_ramp.py)、[BLE截图](tools/cam_snapshot.py)、[USB实时预览](tools/cam_preview.py)、[测试入口](tools/test_all.py) |
-
-### 先在电脑上运行
-
-安装 Python 3.12 或 3.13，并保证本机 GCC 在 PATH 中。下列命令在仓库根目录执行，不连接硬件。
+在仓库根目录执行：
 
 ```bash
-git clone https://github.com/xingxue-ux/mecanum-competition-car.git
-cd mecanum-competition-car
-git switch feat/imu-route-teach
 python -m pip install -r requirements.txt
 python -B tools/test_all.py
 ```
 
-覆盖任务码与校验、模拟视觉回包、姿态与运动、失联停车、步进异常、蓝牙分片、路线几何及合成二维码。提交到 main 或打开 PR 时，GitHub Actions 还会编译 STM32。ESP32 工程需在本地 ESP-IDF 环境验证。
+测试覆盖四轮控制、预测制动、IMU、手动测线帧、舵机、X42S、K230、任务码、RoutePad 状态机和扫码解码。只运行主机测试，不连接硬件。
 
-### 编译 STM32F407ZGT6
-
-使用 Arm GNU Toolchain，需带 newlib-nano。把工具链 bin 目录加入 PATH 或设置 `ARM_GCC_BIN`。本地基线使用 15.2.1。
+STM32 固件（Arm GNU Toolchain，带 newlib-nano）：
 
 ```bash
 python firmware/f407_4motor/build.py
 ```
 
-产物在 `firmware/f407_4motor/build/`。应用从 0x08000000 开始，最后一个扇区 0x080E0000 保存标定和旧路径。烧录前记录当前参数并备份。field 版本屏蔽旧路径自启和云台启动脉冲。
+输出位于 `firmware/f407_4motor/build/`，应用不得越过 `0x080E0000` 的配置扇区。`FIELD_TEST_BOOT=1` 是保留的现场模式：固件默认不上电自跑路径、不给云台加启动脉冲；路径配置和手动执行仍可用。
 
-### 编译 ESP32-S3
+Android（JDK 17、Android SDK 35 / build-tools 35.0.0，设置 `ANDROID_HOME`）：
 
-使用已激活的 ESP-IDF 5.3.2 终端。两种模式择一构建，板型需匹配实际 Flash 和 PSRAM 配置。组件及 STM32 共享的任务码解析源文件均在仓库内。
+```bash
+python android/RoutePad/test.py
+python android/RoutePad/build.py
+```
+
+产物为 `android/RoutePad/build/RoutePad-1.5.0.apk`，调试签名。
+
+ESP32-S3（已激活 ESP-IDF 5.3.2 终端）：
 
 ```bash
 cd esp32/qr_bridge
-idf.py -DQR_BLE_DEBUG=ON build
+idf.py -DQR_BLE_DEBUG=ON build    # 扫码 + BLE 串口桥（RoutePad 使用此档）
+idf.py -DQR_BLE_DEBUG=OFF build   # 只扫码，USB 串口调试可用
 ```
 
-`ON` 同时开启蓝牙调试和二维码识别。需要关闭蓝牙时在同一目录执行 `idf.py -DQR_BLE_DEBUG=OFF build`。该配置无法接收电脑的蓝牙心跳。构建脚本不会自动烧录。
+选项名沿用历史名称；`ON` 的含义是启用 BLE 桥，已不再包含摄像头预览。两种模式均不自动烧录。
 
-## 连接实车
+## 车上操作
 
-调试版广播名为 `STM32-JOG`。给两块板分别供电并共地，支撑升降机构，保留现场断电条件。仅在受控环境启用蓝牙。请先运行只读查询，将参数换成现场确认的 BLE 设备地址。
+上电默认全体停止。RoutePad 广播名 `STM32-JOG`。串口或 BLE 控制台输入 `?` 查看命令。核心命令：
 
-```bash
-python tools/field_trial.py --address "<BLE_ADDRESS>"
-```
+| 命令 | 作用 |
+|---|---|
+| `S` | 底盘、丝杆、路径、测线、扫码和 K230 停止 |
+| `pose` / `zero` / `imu` / `imuinit` / `t` | 状态、原点、IMU 恢复、轮速状态 |
+| `~0` `~1` `~2` | 依次水平、垫高车头 10°～15°、放平；成功后写 Flash |
+| `~A` / `~E` | RoutePad 合同开始/结束测线；`~X` 停止 |
+| `G f|b|l|r mm` / `T deg` | 相对定距/定角 |
+| `goto x y [deg]` | 绝对坐标与可选航向 |
+| `pt x y [deg] [dwell]` / `plist` / `pclear` / `prun` / `pstop` | 路径点、列表、清空、执行、停止 |
+| `dwell [ms]` / `auto 0|1` / `loop 0|1` / `save` / `restore` | 默认停留、配置与 RAM 恢复 |
+| `cal [kx ky kw]` / `prof [...]` / `k kp ki` | 前馈换算、速度和轮速环参数 |
+| `J ...` | 舵机角度/脉宽/回中/释放/平滑/限幅/启动角 |
+| `step ...` | X42S 状态/限流/移动/停止/复位 |
+| `qr scan|plan` / `k230 ...` | 请求扫码、预览任务；K230 指令与状态 |
 
-调试工具也可从本机环境变量 `CAR_BLE_ADDRESS` 读取地址。不要把地址写进源码或公开日志。先看[接线、命令和停止条件](docs/field-notes.md)，确认控制台返回有效状态后再安排实车试验。
+电脑命令行可用 `CAR_BLE_ADDRESS=<设备地址>` 指定本车，再执行 `python tools/ble_cli.py pose`。RoutePad 只导出 `<时间>-legs.csv`；用 `python tools/route_report.py <文件...>` 汇总多次测线。旧版的实时高频日志、原始 IMU 数值窗、轨迹图和独立摄像头预览不在核心版内。
 
-## 许可与范围
+## 接线与存储
 
-原创代码按 [GPL-3.0-only](LICENSE) 发布。[第三方组件及其许可](THIRD_PARTY.md)单独列出。K230 板端推理代码、模型、厂商资料、Flash 备份、实车原始日志及私有参数不在本仓库。
+- 控制台/ESP32 桥：USART1 `PA9=TX, PA10=RX, 115200`。
+- K230：USART3 `PD8=TX, PD9=RX, 115200`。
+- X42S：UART4 `PC10=TX, PC11=RX, 115200`，模块自动收发，无 DE 控制。
+- IMU：软件 I²C `PB10=SCL, PB11=SDA`；舵机 `PE5/PB9/PE6`。
+- 参数在 Flash 扇区 11 `0x080E0000`。`config.h` 的旧前缀、舵机块和尾部 48 字节 IMU 标定块布局不变，已有的标定、舵机限幅、路径与参数可继续读取。
+
+实车首次使用或安装变化后按 `~0 → ~1 → ~2` 标定。`G/T/goto/prun` 需要姿态有效且车已停稳；RoutePad 手动测线的 400 ms 失联保护和松手制动始终生效。断电、载物、升降动作和带载测试按现场规程执行。
+
+原创代码许可见 [LICENSE](LICENSE)，第三方组件见 [THIRD_PARTY.md](THIRD_PARTY.md)。

@@ -7,7 +7,7 @@
 #include "clock.h"
 #include "log.h"
 
-#define PORT UART_ID_USART3
+#define PORT K230_UART
 static char line[96];
 static unsigned used;
 static bool discard, has_sample;

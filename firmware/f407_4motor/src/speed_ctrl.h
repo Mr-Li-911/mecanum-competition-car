@@ -35,6 +35,9 @@ void speed_ctrl_update(uint32_t ms);
 void speed_ctrl_enable(bool enable);
 bool speed_ctrl_is_enabled(void);
 
+/** Manual-survey only: give all wheels the same breakaway effort. */
+void speed_ctrl_set_start_boost(bool enabled);
+
 /** 设置增益（x100 定点：kp=400 表示 4.00） */
 void speed_ctrl_set_gains(int32_t kp_x100, int32_t ki_x100);
 void speed_ctrl_get_gains(int32_t *kp_x100, int32_t *ki_x100);

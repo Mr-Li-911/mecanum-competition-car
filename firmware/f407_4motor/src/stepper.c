@@ -76,9 +76,7 @@ static void request(uint8_t code, const uint8_t *data, uint8_t count, uint8_t re
     tx_len = 3+count;
     rx_len = 0;
     expected = reply_length;
-    zdt_link_tx_begin();
     uart_write(ZDT_UART, tx, tx_len);
-    zdt_link_tx_end();
     sent = millis();
     waiting = true;
 }
@@ -371,7 +369,6 @@ void stepper_poll(void)
 void stepper_init(void)
 {
     uart_init(ZDT_UART, BOARD_UART_BAUD);
-    rs485_de_init();
     schedule(ST_STOP, 0);  /* Also covers an MCU-only reset while the drive is powered. */
     stepper_poll();
 }

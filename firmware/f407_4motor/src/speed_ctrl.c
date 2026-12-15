@@ -25,6 +25,7 @@
 #define I_LIMIT           3000     /* 积分限幅（配合 Ki=0.15 -> 最大贡献 450） */
 #define DEADZONE_RPM      3        /* 死区 ±3 RPM */
 #define OPENLOOP_DUTY_PER_RPM_X100  320   /* 开环换算：1 RPM ≈ 3.2 占空比 */
+#define START_BOOST_INTEGRAL 700   /* Ki=0.50: same 350 duty preload on all wheels */
 
 /* 遥测：供 SWD 读取 */
 volatile int32_t g_speed_target[4];
@@ -36,6 +37,7 @@ static speed_ctrl_t s_c[4];
 static int32_t s_kp_x100 = KP_DEFAULT_X100;
 static int32_t s_ki_x100 = KI_DEFAULT_X100;
 static bool    s_enabled = true;
+static bool    s_start_boost = false;
 
 static int32_t clamp32(int32_t v, int32_t lo, int32_t hi)
 {
@@ -58,6 +60,7 @@ void speed_ctrl_init(void)
     s_kp_x100 = KP_DEFAULT_X100;
     s_ki_x100 = KI_DEFAULT_X100;
     s_enabled = true;
+    s_start_boost = false;
     g_speed_loop_enabled = 1U;
     motor_stop_all();
 }
@@ -69,6 +72,11 @@ void speed_ctrl_set_target(uint8_t idx, int32_t rpm)
     }
     /* Shed stored drive effort as the outer loop reduces its speed limit. */
     int32_t old=s_c[idx].target;
+    if (old == 0 && rpm != 0 && s_start_boost) {
+        /* Static friction differs per gearbox. Seed identical torque on every
+           wheel so the first PWM update breaks all four loose together. */
+        s_c[idx].integral = rpm > 0 ? START_BOOST_INTEGRAL : -START_BOOST_INTEGRAL;
+    }
     if ((old>0 && rpm<old) || (old<0 && rpm>old)) {
         if ((old>0)==(rpm>0)) s_c[idx].integral=s_c[idx].integral*rpm/old;
         else s_c[idx].integral=0;
@@ -147,6 +155,11 @@ void speed_ctrl_enable(bool enable)
     for (uint8_t i = 0U; i < 4U; i++) {
         s_c[i].integral = 0;
     }
+}
+
+void speed_ctrl_set_start_boost(bool enabled)
+{
+    s_start_boost = enabled;
 }
 
 bool speed_ctrl_is_enabled(void)
