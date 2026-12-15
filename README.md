@@ -3,9 +3,9 @@
 [![离线检查](https://github.com/xingxue-ux/mecanum-competition-car/actions/workflows/checks.yml/badge.svg)](https://github.com/xingxue-ux/mecanum-competition-car/actions/workflows/checks.yml)
 [![License](https://img.shields.io/badge/license-GPL--3.0--only-blue)](LICENSE)
 
-四轮麦克纳姆底盘的 STM32F407 固件、ESP32-S3 蓝牙扫码程序和上位机调试工具。当前实车主控为 `v1.3.2-field`。已验证 X42S 通信与电机编码器回位，滑块行程和上下方向仍待实测。自动取放、码垛与整场连续运行仍在开发。
+四轮麦克纳姆底盘的 STM32F407 固件、ESP32-S3 蓝牙扫码程序和上位机调试工具。当前实车主控为 `v1.3.3-field`，新增 J1 云台本地 50 Hz S 曲线斜坡并完成上下行实车验证。X42S 正向脉冲已由现场目视确认下降，但第二次 5 mm 试验出现 `RS485_OR_ACK` 未闭环，机械零位、真实行程和带载能力仍待实测。底盘低速 `trial` 未正常到点，实测位移大于里程计且存在横偏，正在排查机械负载与标定；自动取放、码垛与整场连续运行仍在开发。
 
-**接手调试请先读 [交接文档](docs/handover.md) 和 [12 月 15 日丝杆联调日志](docs/2026-12-15-x42s.md)。** 升降测试已暂停，未执行下降 5 mm。
+**接手调试请先读 [交接文档](docs/handover.md)、[12 月 15 日全天调试日志](docs/2026-12-15-debug-log.md) 和 [X42S 丝杆联调日志](docs/2026-12-15-x42s.md)。** 升降通信异常和机械标定仍未闭环，整场自动取放尚未验收。
 
 [实车问题](https://github.com/xingxue-ux/mecanum-competition-car/issues/new?template=field-test.yml) · [软件问题或建议](https://github.com/xingxue-ux/mecanum-competition-car/issues/new?template=software.yml) · [提交 PR](CONTRIBUTING.md) · [现场调试和已知问题](docs/field-notes.md)
 
@@ -17,7 +17,7 @@
 | 里程与航向 | [运动控制](firmware/f407_4motor/src/motion.c)、[梯形速度规划](firmware/f407_4motor/src/profile.c)、[IMU](firmware/f407_4motor/src/imu.c) |
 | 取放和视觉 | [舵机](firmware/f407_4motor/src/servo.c)、[X42S](firmware/f407_4motor/src/stepper.c)、[K230 协议](firmware/f407_4motor/src/k230.c)、[任务预览](firmware/f407_4motor/src/competition.c) |
 | ESP32-S3 | [蓝牙串口](esp32/qr_bridge/main/ble.c)、[OV2640 扫码](esp32/qr_bridge/main/scan.c) |
-| 调试工具 | [单段监控](tools/field_trial.py)、[路线净距估算](tools/check_field.py)、[测试入口](tools/test_all.py) |
+| 调试工具 | [单段监控](tools/field_trial.py)、[路线净距估算](tools/check_field.py)、[本地舵机斜坡](tools/gimbal_ramp.py)、[测试入口](tools/test_all.py) |
 
 ### 先在电脑上运行
 
