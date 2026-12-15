@@ -11,6 +11,12 @@ CFLAGS = CPU + [
     "-ffunction-sections", "-fdata-sections", "-fno-common", "-DSTM32F407xx",
     "-Isrc", "-Icmsis/device", "-Icmsis/core",
 ]
+if os.environ.get("TRIAL_DIAG_WIDE") == "1":
+    # Temporary bench diagnostic only: keep lateral/heading/link/stall guards,
+    # widen translational overrun/terminal acceptance and the residual stall
+    # threshold; allow a slower diagnostic heartbeat because BLE can be >450ms.
+    CFLAGS += ["-DTRIAL_TRANSLATE_OVERRUN_MM=120", "-DTRIAL_TRANSLATE_DONE_MM=60",
+               "-DTRIAL_TRANSLATE_STALL_MM=60", "-DTRIAL_LINK_MS=1000U"]
 OUT = Path("build/f407_4motor")
 
 

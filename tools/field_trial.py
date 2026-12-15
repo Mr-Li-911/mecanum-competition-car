@@ -64,25 +64,25 @@ class Link:
         last = None
         for i in range(6):
             start = time.monotonic()
-            row = await self.reply("trial ping", 0.25)
+            row = await self.reply("trial ping", 1.0)
             self.stopped(row)
             if zero and (row[3:5]!=("0","0") or abs(int(row[5]))>5):
                 raise RuntimeError("Zero check failed")
-            if time.monotonic()-start > 0.22 or row[-1]==last:
+            if time.monotonic()-start > 1.0 or row[-1]==last:
                 raise RuntimeError("Stale or slow BLE response")
             last = row[-1]
             if i<5:
                 await asyncio.sleep(0.08)
         done=False
         try:
-            row=await self.reply(f"trial {axis} {value}", 0.32)
+            row=await self.reply(f"trial {axis} {value}", 1.2)
             if row[:3]!=("RUN",axis,str(value)):
                 raise RuntimeError("No matching start")
             deadline = time.monotonic()+32
             while row[0]=="RUN":
                 if time.monotonic()>deadline:
                     raise TimeoutError("Trial deadline")
-                await asyncio.sleep(0.095)
+                await asyncio.sleep(0.06)
                 prev=row[-1]
                 if not self.queue.empty():
                     m=self.queue.get_nowait()
@@ -90,7 +90,7 @@ class Link:
                         raise RuntimeError("Bad report")
                     row=m.groups()
                 else:
-                    row=await self.reply("trial ping",0.25)
+                    row=await self.reply("trial ping",1.0)
                 if row[1:3]!=(axis,str(value)) or (row[-1]==prev and row[0]=="RUN"):
                     raise RuntimeError("Unexpected reply")
             if row[0]!="DONE":

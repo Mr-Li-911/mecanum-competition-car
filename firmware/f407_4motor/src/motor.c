@@ -14,8 +14,9 @@
  * 控制方式（正反双向调速，sign-magnitude）：
  *   正转：IN1 = PWM(占空比 d)，IN2 = 0
  *   反转：IN1 = 0，IN2 = PWM(占空比 d)
- *   停止：IN1 = 0，IN2 = 0（滑行）
+ *   释放：IN1 = 0，IN2 = 0（滑行）
  *   刹车：IN1 = 1，IN2 = 1
+ *   正常停车统一使用刹车；motor_set_duty 低于死区仍为释放，便于控制环换向。
  *
  * AT8236 真值表：
  *   IN1=H IN2=L -> 正转      IN1=L IN2=H -> 反转
@@ -167,20 +168,22 @@ int16_t motor_get_duty(uint8_t idx)
 
 void motor_stop_all(void)
 {
-    for (uint8_t i = 0U; i < MOTOR_COUNT; i++) {
-        motor_set_duty(i, 0);
-    }
+    motor_brake_all();
+}
+
+void motor_brake(uint8_t idx)
+{
+    if (idx >= MOTOR_COUNT) return;
+    motor_ctx_t *m = &s_m[idx];
+    set_ccr(m->tim, m->ch_in1, m->arr);   /* IN1=H */
+    set_ccr(m->tim, m->ch_in2, m->arr);   /* IN2=H -> 刹车 */
+    m->duty = 0;
+    g_motor_duty[idx] = 0;
 }
 
 void motor_brake_all(void)
 {
-    for (uint8_t i = 0U; i < MOTOR_COUNT; i++) {
-        motor_ctx_t *m = &s_m[i];
-        set_ccr(m->tim, m->ch_in1, m->arr);   /* IN1=H */
-        set_ccr(m->tim, m->ch_in2, m->arr);   /* IN2=H -> 刹车 */
-        m->duty = 0;
-        g_motor_duty[i] = 0;
-    }
+    for (uint8_t i = 0U; i < MOTOR_COUNT; i++) motor_brake(i);
 }
 
 void motor_set_reversed(uint8_t idx, bool reversed)
