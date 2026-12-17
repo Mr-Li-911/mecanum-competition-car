@@ -70,6 +70,8 @@ uint32_t clock_sysclk_hz(void) { return s_sysclk_hz; }
 uint32_t clock_apb1_hz(void)   { return s_apb1_hz; }
 uint32_t clock_apb2_hz(void)   { return s_apb2_hz; }
 bool     clock_hse_ok(void)    { return s_hse_ok; }
+uint32_t clock_cycles(void)    { return DWT->CYCCNT; }
+uint32_t clock_cycles_to_us(uint32_t cycles) { return cycles / s_cycles_per_us; }
 
 /* ============================================================================
  * 寄存器等待辅助

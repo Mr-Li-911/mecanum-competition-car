@@ -24,9 +24,13 @@ void uart_init(uart_id_t id, uint32_t baud);
 /** 阻塞发送，返回前等待最后一个字节完全移出。 */
 void uart_write(uart_id_t id, const uint8_t *data, uint32_t len);
 void uart_write_str(uart_id_t id, const char *text);
+/** Best-effort single-byte transmit. Returns false when TXE is not ready. */
+bool uart_try_write_byte(uart_id_t id, uint8_t byte);
 
 /** 从接收环形缓冲取一个字节，缓冲空时返回 false。 */
 bool uart_read_byte(uart_id_t id, uint8_t *out);
+/** Discard all bytes already received on this UART. */
+void uart_rx_clear(uart_id_t id);
 
 /** 最近一个字节的接收时刻（ms），用于 UART 空闲断帧。 */
 uint32_t uart_rx_last_tick(uart_id_t id);

@@ -136,6 +136,17 @@ void uart_write_str(uart_id_t id, const char *text)
     }
 }
 
+bool uart_try_write_byte(uart_id_t id, uint8_t byte)
+{
+    if ((unsigned)id >= (unsigned)UART_ID_COUNT) { return false; }
+    USART_TypeDef *port = bases[id];
+    if ((port->CR1 & USART_CR1_UE) == 0U || (port->SR & USART_SR_TXE) == 0U) {
+        return false;
+    }
+    port->DR = byte;
+    return true;
+}
+
 bool uart_read_byte(uart_id_t id, uint8_t *out)
 {
     if ((unsigned)id >= (unsigned)UART_ID_COUNT || out == NULL) {
@@ -148,6 +159,15 @@ bool uart_read_byte(uart_id_t id, uint8_t *out)
     *out = ring->buf[ring->tail];
     ring->tail = (uint16_t)((ring->tail + 1U) % RX_RING_SIZE);
     return true;
+}
+
+void uart_rx_clear(uart_id_t id)
+{
+    if ((unsigned)id >= (unsigned)UART_ID_COUNT) { return; }
+    __disable_irq();
+    rings[id].head = 0U;
+    rings[id].tail = 0U;
+    __enable_irq();
 }
 
 uint32_t uart_rx_last_tick(uart_id_t id)
