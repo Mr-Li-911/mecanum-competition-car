@@ -1,5 +1,6 @@
 /* R11 is the existing BLE protocol name for both start-zone routes. */
 #include "route11.h"
+#include "competition.h"
 #include "motion.h"
 #include "imu.h"
 #include "speed_ctrl.h"
@@ -8,8 +9,8 @@
 #include "log.h"
 #include <stdlib.h>
 
-typedef enum { FORWARD, BACK, LEFT, RIGHT, TURN_LEFT, TURN_RIGHT } action_t;
-typedef struct { action_t zone1, zone2; int16_t amount1, amount2; } leg_t;
+typedef enum { FORWARD, BACK, LEFT, RIGHT, TURN_LEFT, TURN_RIGHT } route_action_t;
+typedef struct { route_action_t zone1, zone2; int16_t amount1, amount2; } leg_t;
 static const leg_t legs[] = {
     /* Action 1    Action 2    Amount 1 / 2 (mm or degrees) */
     {LEFT,        LEFT,         150,  150},
@@ -38,7 +39,7 @@ enum { COUNT = sizeof legs / sizeof legs[0], DWELL_MS = 2000, ZONE_TIMEOUT_MS = 
        LIFT_TIMEOUT_MS = 330000 }; /* 1 mm/s plus segment stop and verification time */
 enum { CENTER_TOL_10 = 50, CENTER_MAX_10 = 800, CENTER_STEP_MM = 40,
        CENTER_TIMEOUT_MS = 30000, CENTER_MAX_MOVES = 10 };
-typedef enum { IDLE, ARMED, RUN, WAIT, DONE, FAULT, ALIGN, TRIM, LIFT, NUDGE } route_phase_t;
+typedef enum { IDLE, ARMED, RUN, WAIT, DONE, FAULT, ALIGN, TRIM, LIFT, NUDGE, SCAN } route_phase_t;
 static route_phase_t phase;
 static unsigned leg;
 static uint32_t started, settled;
@@ -52,7 +53,7 @@ static uint32_t center_started;
 static unsigned center_hits, center_misses, center_moves;
 static unsigned center_color;
 static int32_t trim_mm;
-static action_t trim_action;
+static route_action_t trim_action;
 
 static unsigned route_length(void)
 {
@@ -70,7 +71,7 @@ static unsigned reported_leg(void)
 bool route11_active(void)
 {
     return phase == LIFT || phase == ARMED || phase == RUN || phase == WAIT ||
-           phase == ALIGN || phase == TRIM || phase == NUDGE;
+           phase == ALIGN || phase == TRIM || phase == NUDGE || phase == SCAN;
 }
 
 static int32_t current_amount(void)
@@ -78,17 +79,17 @@ static int32_t current_amount(void)
     return start_zone == 1U ? legs[leg].amount1 : legs[leg].amount2;
 }
 
-static action_t current_action(void)
+static route_action_t current_action(void)
 {
     return start_zone == 1U ? legs[leg].zone1 : legs[leg].zone2;
 }
 
-static bool is_turn(action_t action)
+static bool is_turn(route_action_t action)
 {
     return action == TURN_LEFT || action == TURN_RIGHT;
 }
 
-static const char *action_name(action_t action)
+static const char *action_name(route_action_t action)
 {
     switch (action) {
     case FORWARD: return "FORWARD";
@@ -103,15 +104,19 @@ static const char *action_name(action_t action)
 
 void route11_report(uint32_t now)
 {
-    static const char *const names[] = {"IDLE","ARMED","RUN","WAIT","DONE","FAULT","ALIGN","TRIM","ARMED","NUDGE"};
+    static const char *const names[] = {"IDLE","ARMED","RUN","WAIT","DONE","FAULT",
+                                        "ALIGN","TRIM","ARMED","NUDGE","SCAN"};
     uint32_t dt = now - settled;
-    uint32_t left = phase == WAIT && dt < DWELL_MS ? DWELL_MS - dt : 0U;
+    uint32_t left = (phase == WAIT || phase == SCAN) && dt < DWELL_MS ? DWELL_MS - dt : 0U;
     const bool valid = phase != LIFT && start_zone != 0 && leg < COUNT;
-    const action_t action = valid ? current_action() : FORWARD;
+    const route_action_t action = valid ? current_action() : FORWARD;
     const char *unit = valid ? (is_turn(action) ? "mdeg" : "mm") : "-";
     long target = 0, actual = 0, remaining = 0;
     const char *name = valid ? action_name(action) : "NONE";
-    if (phase == NUDGE) {
+    if (phase == SCAN) {
+        name = "QR";
+        unit = "-";
+    } else if (phase == NUDGE) {
         name = "RIGHT";
         unit = "mm";
         target = 50;
@@ -148,6 +153,7 @@ void route11_abort(const char *why, uint32_t now)
 {
     if (!route11_active()) return;
     if (phase == LIFT && stepper_busy()) stepper_stop();
+    if (phase == SCAN) competition_cancel();
     if (phase == ALIGN && k230_state() == K_WAIT_YOLO) k230_request("STOP");
     k230_zone_end();
     phase = FAULT;
@@ -159,7 +165,7 @@ void route11_abort(const char *why, uint32_t now)
 static void launch(uint32_t now)
 {
     const int32_t amount = current_amount();
-    const action_t action = current_action();
+    const route_action_t action = current_action();
     if (leg == 0) planned_heading_deg = 0;
     started = now;
     initial_yaw = imu_yaw_cd();
@@ -442,6 +448,7 @@ void route11_poll(uint32_t now, bool stationary)
             k230_zone_end();
             if (id == 1U || id == 2U) {
                 start_zone = id;
+                if (id == 1U) competition_cancel(); /* Discard any earlier manual scan. */
                 log_printf("[R11] 识别到%u号启停区，启动路线%u\r\n", id, id);
                 leg = 0;
                 motion_reset_pose();
@@ -456,16 +463,29 @@ void route11_poll(uint32_t now, bool stationary)
         }
         return;
     }
-    if (phase == WAIT) {
+    if (phase == WAIT || phase == SCAN) {
         if (!stationary || abs(imu_rate_d10()) > 10) {
             route11_abort("MOVED_IN_WAIT", now);
-        } else if (now - settled >= DWELL_MS) {
+            return;
+        }
+        if (phase == SCAN) {
+            if (competition_scan_pending()) return;
+            task_code_t task;
+            if (!competition_get_task(&task)) {
+                route11_abort("QR_TIMEOUT", now);
+                return;
+            }
+            phase = WAIT;
+            reason = "QR_OK";
+            route11_report(now);
+        }
+        if (now - settled >= DWELL_MS) {
             ++leg;
             launch(now);
         }
         return;
     }
-    const action_t action = current_action();
+    const route_action_t action = current_action();
     const bool turn = is_turn(action);
     if (now - started >= (turn ? 32000U : 15000U)) {
         route11_abort("TIMEOUT", now);
@@ -484,6 +504,18 @@ void route11_poll(uint32_t now, bool stationary)
         return;
     }
     if (!stationary || abs(imu_rate_d10()) > 10) return;
+    /* Scan during the dwell after backing up. Only this ticket can release leg 3. */
+    if (start_zone == 1U && leg == 1U) {
+        settled = now;
+        phase = SCAN;
+        reason = "WAIT_QR";
+        if (!competition_scan()) {
+            route11_abort("QR_BUSY", now);
+            return;
+        }
+        route11_report(now);
+        return;
+    }
     if (start_zone == 1U && leg == 4U) {
         started = now;
         settled = 0;

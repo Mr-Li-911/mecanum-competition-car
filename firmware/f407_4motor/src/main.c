@@ -1,4 +1,4 @@
-#define APP_VERSION "1.5.0-odo23"
+#define APP_VERSION "1.5.0-odo24"
 
 #include <stdlib.h>
 
