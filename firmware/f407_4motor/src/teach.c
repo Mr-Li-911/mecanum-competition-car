@@ -27,6 +27,7 @@ static unsigned key, sequence, generation, count, release_ms;
 static char direction;
 static int rpm;
 static float start_x, start_y, start_h;
+static bool hold_heading;
 static float release_x, release_y, release_h;
 static bool moving, settling, recording, finished;
 static const char *status;
@@ -99,7 +100,7 @@ static void report(void)
                (long)imu_yaw_d10(), lroundf(ins->vx), lroundf(ins->vy),
                lroundf(ins->ax), lroundf(ins->ay), (long)imu_rate_d10(),
                (int)encoder_get_rpm(0), (int)encoder_get_rpm(1),
-               (int)encoder_get_rpm(2), (int)encoder_get_rpm(3), (unsigned)imu_ok(),
+               (int)encoder_get_rpm(2), (int)encoder_get_rpm(3), (unsigned)imu_displacement_ok(),
                mount ? (int)(1000.0f * mount->up[0]) : 0,
                mount ? (int)(1000.0f * mount->up[1]) : 0,
                mount ? (int)(1000.0f * mount->up[2]) : 0, status);
@@ -107,10 +108,15 @@ static void report(void)
 
 static void begin_leg(char d, int speed)
 {
+    if (!imu_displacement_ok()) {
+        teach_stop("IMU_DISPLACEMENT");
+        return;
+    }
     const inertial_t *ins = imu_data();
     start_x = ins->x;
     start_y = ins->y;
     start_h = ins->yaw;
+    hold_heading = !is_turn(d) && imu_ok();
     imu_begin_leg();
     speed_ctrl_set_start_boost(true);
     direction = d;
@@ -143,6 +149,10 @@ static void release(void)
 
 static void settle(uint32_t now)
 {
+    if (!imu_displacement_ok()) {
+        teach_stop("IMU_DISPLACEMENT");
+        return;
+    }
     const inertial_t *ins = imu_data();
     if (now - released > 2000U) {
         teach_stop("UNSTABLE");
@@ -203,9 +213,21 @@ void teach_poll(void)
     const int ramp = 7 + (int)((now - began) / 14U);
     const int desired = (direction == 'B' || direction == 'R' || direction == 'E' ? -1 : 1) *
                         (rpm < ramp ? rpm : ramp);
+    int turn = is_turn(direction) ? desired : 0;
+    if (hold_heading) {
+        if (!imu_ok()) {
+            teach_stop("IMU_HEADING");
+            return;
+        }
+        turn = motion_heading_hold(lroundf(start_h * 10.0f));
+        // Keep each wheel driving in its intended direction during ramp-up.
+        const int limit = abs(desired) / 3;
+        if (turn > limit) turn = limit;
+        if (turn < -limit) turn = -limit;
+    }
     chassis_set_velocity(direction == 'F' || direction == 'B' ? desired : 0,
                          direction == 'L' || direction == 'R' ? desired : 0,
-                         is_turn(direction) ? desired : 0);
+                         turn);
 }
 
 static int hex_value(const char *p, int digits)
@@ -267,6 +289,10 @@ static void packet(const char *p)
             teach_stop("BUSY");
             return;
         }
+        if (!imu_displacement_ok()) {
+            teach_stop("IMU_DISPLACEMENT");
+            return;
+        }
         const int gear = p[11] - '1';
         begin_leg(d, is_turn(d) ? turn_rpm[gear] : move_rpm[gear]);
     }
@@ -281,7 +307,7 @@ void teach_command(const char *p)
     } else if (!strncmp(p, "~V", 2)) {
         packet(p);
     } else if (recording && !strcmp(p, "~E") && !moving && !settling && resting()) {
-        if (!imu_ok() || millis() - beat >= DEADMAN_MS) {
+        if (!imu_displacement_ok() || millis() - beat >= DEADMAN_MS) {
             teach_stop("STALE");
         } else {
             recording = false;

@@ -14,9 +14,10 @@ SUITES = {
     "inertial": ("inertial",),
     "speed_ctrl": ("speed_ctrl",),
     "braking": ("profile",),
-    "motion_nav": ("motion", "nav", "profile"),
+    "motion_nav": ("motion", "nav", "profile", "route11", "k230"),
     "stepper": ("stepper",),
     "servo": ("servo",),
+    "log": ("log",),
 }
 DEFINES = """BOARD_CONFIG_H MOTOR_DUTY_MAX=1000 ENCODER_CPR=1320 SPEED_PERIOD_MS=50
 K230_UART_BAUD=115200 BOARD_UART_BAUD=115200 FIELD_TEST_BOOT=1""".split()
@@ -40,5 +41,6 @@ if __name__ == "__main__":
         subprocess.run([sys.executable, "-B", "android/RoutePad/test.py"], cwd=ROOT, check=True)
     else:
         print("SKIP: RoutePad Java tests require a JDK")
-    for test in ["tools/test_route_report.py", "esp32/qr_bridge/tests/qr_test.py"]:
+    for test in ["tools/test_route_report.py", "tools/test_route11_ble.py",
+                 "esp32/qr_bridge/tests/qr_test.py"]:
         subprocess.run([sys.executable, "-B", test], cwd=ROOT, check=True)

@@ -49,6 +49,27 @@ static uint32_t last_sample;
 static mounting_t mount;
 static float level[3];
 static bool have_level, have_mount, s_ok;
+static imu_health_t health;
+static bool had_fault;
+static inertial_fault_t active_fault;
+static const char *motion_phase = "IDLE";
+static uint32_t next_sample_ms;
+static uint64_t sample_total_us;
+static uint32_t sample_count;
+static uint8_t delayed_streak;
+
+#define IMU_SAMPLE_PERIOD_MS 10U
+#define IMU_SAMPLE_STALE_MS  35U
+#define IMU_DELAY_TRANSIENT_MS 100U
+#define IMU_DELAY_FAULT_COUNT   3U
+
+static void invalidate_state(inertial_fault_t fault)
+{
+    state.ready = false;
+    state.heading_valid = false;
+    state.displacement_valid = false;
+    state.last_fault = fault;
+}
 
 /* ---------------- 位操作 ---------------- */
 static inline void scl_hi(void) { GPIOB_ODR |=  (1UL << PIN_SCL); }
@@ -214,7 +235,7 @@ static int mpu_whoami(void)
 bool imu_init(void)
 {
     s_ok = false;
-    state.ready = false;
+    invalidate_state(INERTIAL_FAULT_SAMPLE_IO);
     imu_zero_yaw();
 
     bb_init();
@@ -250,6 +271,9 @@ bool imu_init(void)
     }
 
     s_ok = true;
+    health.sensor_ok = true;
+    last_sample=millis();
+    next_sample_ms=last_sample+IMU_SAMPLE_PERIOD_MS;
     return true;
 }
 
@@ -273,7 +297,7 @@ void imu_set_mount(const mounting_t *m) {
     have_mount=m!=NULL;
     if(m) mount=*m;
     have_level=false;
-    state.ready=false;
+    invalidate_state(INERTIAL_FAULT_ATTITUDE);
 }
 const mounting_t *imu_mount(void) { return have_mount ? &mount : NULL; }
 const inertial_t *imu_data(void) { return &state; }
@@ -299,7 +323,7 @@ bool imu_restore_saved(void)
     float bias[3],mean[3],mag;
     int32_t sum[3]={0,0,0};
     if(!s_ok || src->magic!=CFG_IMU_MAGIC) {
-        state.ready=false;
+        invalidate_state(INERTIAL_FAULT_ATTITUDE);
         have_mount=false;
         return false;
     }
@@ -307,14 +331,14 @@ bool imu_restore_saved(void)
     memcpy(saved.forward,src->forward,sizeof(saved.forward));
     memcpy(bias,src->bias,sizeof(bias));
     if(!inertial_restore(&probe,&saved,src->gravity,bias)) {
-        state.ready=false;
+        invalidate_state(INERTIAL_FAULT_ATTITUDE);
         have_mount=false;
         return false;
     }
     for(int n=0;n<16;n++) {
         int16_t raw[6];
         if(!imu_sample(raw)) {
-            state.ready=false;
+            invalidate_state(INERTIAL_FAULT_SAMPLE_IO);
             have_mount=false;
             return false;
         }
@@ -330,7 +354,7 @@ bool imu_restore_saved(void)
        body acceleration and the quiet detector can never engage. */
     if(!isfinite(mag) || !inertial_relevel(&adjusted,&saved,mean) ||
        !inertial_restore(&state,&adjusted,mag,bias)) {
-        state.ready=false;
+        invalidate_state(INERTIAL_FAULT_ATTITUDE);
         have_mount=false;
         return false;
     }
@@ -338,12 +362,13 @@ bool imu_restore_saved(void)
     have_mount=true;
     have_level=false;
     last_sample=millis();
+    next_sample_ms=last_sample+IMU_SAMPLE_PERIOD_MS;
     return true;
 }
 
 bool imu_setup(unsigned stage)
 {
-    state.ready=false;
+    invalidate_state(INERTIAL_FAULT_ATTITUDE);
     if(stage==0) have_mount=have_level=false;
     if(stage>2 || (stage==1&&!have_level) || (stage==2&&!have_mount)) return false;
     if(!imu_init()) return false;
@@ -373,6 +398,7 @@ bool imu_setup(unsigned stage)
         return have_mount;
     }
     last_sample=millis();
+    next_sample_ms=last_sample+IMU_SAMPLE_PERIOD_MS;
     if(!inertial_level(&state,&mount,mean,gyro)) return false;
     if(stage==2) {
         bool saved=store_calibration();
@@ -384,18 +410,110 @@ bool imu_setup(unsigned stage)
 }
 
 void imu_poll(bool neutral) {
-    if(!state.ready) return;
-    uint32_t now=millis(), dt=now-last_sample;
-    if(dt<10) return;
+    if(!state.heading_valid) return;
+    uint32_t now=millis();
+    if((int32_t)(now-next_sample_ms)<0) return;
+    next_sample_ms=now+IMU_SAMPLE_PERIOD_MS;
+
+    uint32_t sample_start=clock_cycles();
     int16_t v[6];
-    last_sample=now;
-    if(!imu_sample(v) || !inertial_step(&state,v,dt,neutral)) state.ready=false;
+    uint32_t dt=now-last_sample;
+    health.sample_interval_ms=dt;
+    bool frame_ok=false;
+    if(dt>IMU_SAMPLE_STALE_MS) {
+        bool transient=dt<=IMU_DELAY_TRANSIENT_MS &&
+                       delayed_streak+1U<IMU_DELAY_FAULT_COUNT;
+        if(transient) {
+            delayed_streak++;
+            health.delayed_intervals++;
+            health.skipped_intervals++;
+            last_sample=now;
+            if(health.delayed_intervals==1U) {
+                log_printf("[IMU] 偶发采样延迟=%lums，跳过一帧\r\n",
+                           (unsigned long)dt);
+            }
+        } else {
+            invalidate_state(INERTIAL_FAULT_SAMPLE_INTERVAL);
+        }
+    } else {
+        delayed_streak=0;
+        frame_ok=imu_sample(v);
+        if(!frame_ok) {
+            invalidate_state(INERTIAL_FAULT_SAMPLE_IO);
+        } else {
+            frame_ok=inertial_step(&state,v,dt,neutral);
+        }
+        last_sample=now;
+    }
+
+    uint32_t sample_us=clock_cycles_to_us(clock_cycles()-sample_start);
+    health.sample_duration_us=sample_us;
+    if(sample_us>health.sample_duration_max_us) health.sample_duration_max_us=sample_us;
+    sample_total_us+=sample_us;
+    sample_count++;
+    health.sample_duration_avg_us=sample_total_us/sample_count;
+    health.sample_count=sample_count;
+
+    inertial_fault_t fault=state.last_fault;
+    bool faulted=!state.heading_valid || !state.displacement_valid;
+    if(faulted && (!had_fault || active_fault!=fault)) {
+        if(health.first_fault==INERTIAL_FAULT_NONE) {
+            health.first_fault=fault;
+            health.first_fault_ms=now;
+            health.first_fault_interval_ms=dt;
+            health.first_fault_phase=motion_phase;
+        }
+        health.last_fault=fault;
+        health.last_fault_ms=now;
+        health.fault_count++;
+        health.recovered=false;
+        log_printf("[IMU] %s失效，原因=%s 采样=%lums 阶段=%s\r\n",
+                   state.heading_valid ? "位移" : "航向", inertial_fault_name(fault),
+                   (unsigned long)dt, motion_phase);
+    }
+    if(faulted) {
+        had_fault=true;
+        active_fault=fault;
+    } else if(had_fault) {
+        health.recovered=true;
+        had_fault=false;
+        active_fault=INERTIAL_FAULT_NONE;
+        log_printf("[IMU] 已自动恢复，采样=%lums 阶段=%s\r\n",
+                   (unsigned long)dt, motion_phase);
+    }
+    health.sensor_ok=s_ok && (frame_ok || (!faulted && dt>IMU_SAMPLE_STALE_MS));
+    health.heading_valid=state.heading_valid;
+    health.displacement_valid=state.displacement_valid;
 }
 
 int32_t imu_yaw_cd(void) { return (int32_t)lroundf(state.yaw*100); }
 int32_t imu_yaw_d10(void) { return imu_yaw_cd()/10; }
 int32_t imu_rate_d10(void) { return (int32_t)lroundf(state.rate*10); }
-bool imu_ok(void) { return s_ok && state.ready && millis()-last_sample<=35; }
+bool imu_ok(void) { return s_ok && state.heading_valid && millis()-last_sample<=35; }
+bool imu_displacement_ok(void) { return imu_ok() && state.displacement_valid; }
+const imu_health_t *imu_health(void) {
+    health.sensor_ok = s_ok;
+    health.heading_valid = imu_ok();
+    health.displacement_valid = imu_displacement_ok();
+    return &health;
+}
+const char *imu_heading_fault_name(void) {
+    if (!state.heading_valid) {
+        return state.last_fault != INERTIAL_FAULT_NONE ?
+               inertial_fault_name(state.last_fault) : "航向不可用";
+    }
+    return millis()-last_sample>35 ? "采样间隔超限" : "航向有效";
+}
+const char *imu_displacement_fault_name(void) {
+    if (!state.displacement_valid) {
+        return state.last_fault != INERTIAL_FAULT_NONE ?
+               inertial_fault_name(state.last_fault) : "惯性位移不可用";
+    }
+    return millis()-last_sample>35 ? "采样间隔超限" : "位移有效";
+}
+void imu_set_motion_phase(const char *phase) { motion_phase=phase ? phase : "IDLE"; }
+const char *imu_motion_phase(void) { return motion_phase; }
 void imu_zero_yaw(void) { state.yaw=0; }
 void imu_reset_pose(void) { inertial_zero(&state); }
 void imu_begin_leg(void) { inertial_begin(&state); }
+void imu_set_translation_inhibit(bool inhibited) { inertial_set_translation_inhibit(&state, inhibited); }

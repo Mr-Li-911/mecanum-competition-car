@@ -1,4 +1,4 @@
-#define APP_VERSION "1.5.0"
+#define APP_VERSION "1.5.0-odo23"
 
 #include <stdlib.h>
 
@@ -19,6 +19,7 @@
 #include "servo.h"
 #include "k230.h"
 #include "teach.h"
+#include "route11.h"
 
 /* PC13 板载 LED，低电平点亮。 */
 static void led_init(void)
@@ -55,6 +56,7 @@ static bool autorun_countdown(uint32_t seconds)
     uint32_t last_blink = start;
     bool on = false;
     while (millis() - start < seconds * 1000UL) {
+        log_poll();
         stepper_poll();
         uint8_t byte;
         if (uart_read_byte(CONSOLE_UART, &byte)) {
@@ -135,32 +137,42 @@ int main(void)
     }
 
     uint32_t last_speed = millis();
+    uint32_t last_brake_check = last_speed;
     uint32_t last_rearm = millis();
+    route11_boot_arm();
 
     while (true) {
+        log_poll();
         bool neutral = true;
         for (unsigned i = 0; i < 4; i++) {
             if (speed_ctrl_get(i)->target || motor_get_duty(i)) neutral = false;
         }
         imu_poll(neutral);
 
-        if (!imu_ok() && (motion_busy() || nav_busy())) {
-            nav_stop();
-            motion_stop();
-        }
         teach_poll();
         stepper_poll();
         console_poll();
         k230_poll();
 
         const uint32_t now = millis();
+        if (!route11_active() && !nav_busy()) {
+            route11_boot_poll(now, all_stopped());
+        }
+        if (route11_active()) {
+            route11_poll(now, all_stopped());
+        }
         const uint32_t elapsed = now - last_speed;
+        if (now - last_brake_check >= 10U || elapsed >= SPEED_PERIOD_MS) {
+            last_brake_check = now;
+            motion_check_left_brake(elapsed);
+        }
         if (elapsed >= SPEED_PERIOD_MS) {
             last_speed = now;
             encoder_poll(elapsed);
             motion_update(elapsed);
             nav_update(elapsed);
             speed_ctrl_update(elapsed);
+            if (route11_active()) route11_poll(millis(), all_stopped());
 
             /* 姿态跟踪失效后，只允许在无动作、四轮静止时从 Flash 重新找平。 */
             if (!imu_ok() && !motion_busy() && !nav_busy() && !teach_active() &&
@@ -173,7 +185,7 @@ int main(void)
             }
         }
 
-        if (autorun_active && config->loop_run && !nav_busy() &&
+        if (autorun_active && config->loop_run && !nav_busy() && !route11_active() &&
             nav_path_len() > 0U && nav_path_completed() == nav_path_len()) {
             static uint32_t idle_since;
             if (idle_since == 0U) {

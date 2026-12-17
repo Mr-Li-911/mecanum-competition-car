@@ -66,6 +66,14 @@ bool config_load(void);
 /** 写回 Flash；返回 true 表示成功 */
 bool config_save(void);
 
+/* Separate from cfg_t so legacy calibration CRCs and offsets stay intact.
+ * offset = encoder counts to the camera setpoint, positive for descent. */
+typedef struct {
+    int32_t position, offset;
+} lift_checkpoint_t;
+bool config_lift_read(lift_checkpoint_t *out);
+bool config_lift_write(const lift_checkpoint_t *point);
+
 cfg_t *config_get(void);
 
 /** 恢复出厂默认（路径=空，自动跑=关，标定=48/47/14） */

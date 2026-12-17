@@ -7,6 +7,7 @@
 #include "profile.h"
 #include "imu.h"
 #include "chassis.h"
+#include "log.h"
 static int turn_sign;
 static bool brake_latched;
 
@@ -139,6 +140,7 @@ nav_mode_t nav_mode(void) { return s_mode; }
 
 void nav_stop(void)
 {
+    imu_set_translation_inhibit(false);
     if (s_mode == NAV_IDLE) { s_completed = 0; }  /* 也能取消两轮自动运行之间的等待 */
     s_mode = NAV_IDLE;
     s_turning = false;
@@ -302,6 +304,7 @@ static void drive_to_point(bool fine, uint32_t ms)
 
 static void drive_to_heading(int32_t rpm_cap, uint32_t ms)
 {
+    imu_set_translation_inhibit(true);
     int32_t px = 0, py = 0, pd = 0;
     motion_get_pose(&px, &py, &pd);
 
@@ -355,7 +358,10 @@ static void arrive_at_target(void)
 /* ---------------- 主循环 ---------------- */
 void nav_update(uint32_t ms)
 {
-    if (s_mode != NAV_IDLE && !g_motion_using_imu) nav_stop();
+    if (s_mode != NAV_IDLE && !g_motion_using_imu) {
+        log_printf("[停车] 原因=%s（导航）\r\n", imu_heading_fault_name());
+        nav_stop();
+    }
     if (s_mode == NAV_IDLE) {
         return;
     }

@@ -21,6 +21,8 @@
 #include "k230.h"
 #include "competition.h"
 #include "console.h"
+#include "route11.h"
+#include "clock.h"
 
 static char line_buffer[CONSOLE_LINE_MAX];
 static uint8_t line_length;
@@ -28,7 +30,7 @@ static bool line_overflow;
 static uint32_t previous_drops;
 static uint32_t default_dwell_ms = 2000U;
 
-static void echo(const char *text) { uart_write_str(CONSOLE_UART, text); }
+static void echo(const char *text) { log_raw(text, (uint32_t)strlen(text)); }
 
 static bool parse_long(const char *text, long minimum, long maximum, long *out)
 {
@@ -109,8 +111,9 @@ static void help(char *args)
     echo(" cal [kx ky kw] | prof [G path accel decel kp] | k <kp> <ki>\r\n");
     echo(" auto <0|1> | loop <0|1> | save/restore 配置\r\n");
     echo(" J <1..3> <0..270> | J S/C/R/U/M/P/B 舵机控制与标定\r\n");
-    echo(" step [info|limit mA|move pulses rpm|stop|reset] X42S\r\n");
+    echo(" step [info|mark height_0.01mm|limit mA|move pulses rpm|stop|reset] X42S\r\n");
     echo(" qr [scan|plan] 任务码 | k230 [STOP|YOLO|TRA1..3] 视觉\r\n");
+    echo(" r11 auto | r11 | r11? | r11 stop | S\r\n");
     echo(" ?/h 帮助\r\n> ");
 }
 
@@ -119,7 +122,56 @@ static void status(char *args)
     (void)args;
     int16_t vx = 0, vy = 0, w = 0;
     chassis_get_velocity(&vx, &vy, &w);
+    route11_report(millis());
     log_printf("[底盘] vx=%d vy=%d w=%d\r\n", (int)vx, (int)vy, (int)w);
+    int32_t brake_mm = 0, settled_mm = 0;
+    bool brake_recorded = false;
+    motion_get_brake_record(&brake_mm, &settled_mm, &brake_recorded);
+    log_printf("[定距] 制动=%ld mm 停稳=%ld mm 过冲=%ld mm%s\r\n",
+               (long)brake_mm, (long)settled_mm,
+               (long)(settled_mm - brake_mm), brake_recorded ? "" : "（等待停稳）");
+    int32_t turn_error_mdeg = 0;
+    uint32_t turn_fine_cycles = 0;
+    bool turn_settled = false;
+    motion_get_turn_record(&turn_error_mdeg, &turn_fine_cycles, &turn_settled);
+    int32_t turn_abs = abs((int)turn_error_mdeg);
+    log_printf("[航向] 最终误差=%s%ld.%02ld度 微调=%lu次 复核=%s\r\n",
+               turn_error_mdeg < 0 ? "-" : "+", (long)(turn_abs / 1000),
+               (long)((turn_abs % 1000) / 10), (unsigned long)turn_fine_cycles,
+               turn_settled ? "通过" : "未完成");
+    log_printf("[停车] 最近原因=%s\r\n", motion_get_last_stop_reason());
+    log_printf("[日志] 队列=%u/%u 丢弃=%lu\r\n",
+               (unsigned)log_queue_used(), (unsigned)log_queue_capacity(),
+               (unsigned long)log_drop_count());
+    const imu_health_t *health = imu_health();
+    log_printf("[IMU] 航向=%s 位移=%s 最近采样=%lums 自动恢复=%s\r\n",
+               imu_ok() ? "有效" : "失效",
+               imu_displacement_ok() ? "有效" : "失效",
+               (unsigned long)health->sample_interval_ms,
+               health->recovered ? "是" : "否");
+    log_printf("[IMU] 采样耗时=%lu/%lu/%luus 次数=%lu 延迟=%lu 跳帧=%lu\r\n",
+               (unsigned long)health->sample_duration_us,
+               (unsigned long)health->sample_duration_max_us,
+               (unsigned long)health->sample_duration_avg_us,
+               (unsigned long)health->sample_count,
+               (unsigned long)health->delayed_intervals,
+               (unsigned long)health->skipped_intervals);
+    if (health->first_fault != INERTIAL_FAULT_NONE) {
+        log_printf("[IMU] 首故障=%s 时间=%lums 间隔=%lums 阶段=%s 次数=%lu\r\n",
+                   inertial_fault_name(health->first_fault),
+                   (unsigned long)health->first_fault_ms,
+                   (unsigned long)health->first_fault_interval_ms,
+                   health->first_fault_phase ? health->first_fault_phase : "IDLE",
+                   (unsigned long)health->fault_count);
+    }
+    int32_t target_mdeg = 0, actual_mdeg = 0;
+    motion_get_turn_status(&target_mdeg, &actual_mdeg, &turn_error_mdeg,
+                           &turn_fine_cycles, &turn_settled);
+    log_printf("#M,%u,%u,%s,%ld,%ld,%ld,%lu,%s\r\n",
+               (unsigned)imu_ok(), (unsigned)imu_displacement_ok(),
+               imu_motion_phase(), (long)target_mdeg, (long)actual_mdeg,
+               (long)turn_error_mdeg, (unsigned long)turn_fine_cycles,
+               motion_get_last_stop_reason());
     int32_t kp = 0, ki = 0;
     speed_ctrl_get_gains(&kp, &ki);
     log_printf("[闭环] %s  Kp=%ld.%02ld Ki=%ld.%02ld\r\n",
@@ -145,8 +197,9 @@ static void imu_status(char *args)
     }
     const inertial_t *state = imu_data();
     const mounting_t *mount = imu_mount();
-    log_printf("[IMU] ready=%u a=%d,%d,%d g=%d,%d,%d yaw=%ld up=%d,%d,%d\r\n",
-               (unsigned)imu_ok(), raw[0], raw[1], raw[2], raw[3], raw[4], raw[5],
+    log_printf("[IMU] heading=%u displacement=%u a=%d,%d,%d g=%d,%d,%d yaw=%ld up=%d,%d,%d\r\n",
+               (unsigned)imu_ok(), (unsigned)imu_displacement_ok(),
+               raw[0], raw[1], raw[2], raw[3], raw[4], raw[5],
                (long)imu_yaw_cd(), (int)(1000.0f * state->up[0]),
                (int)(1000.0f * state->up[1]), (int)(1000.0f * state->up[2]));
     if (mount) {
@@ -478,6 +531,9 @@ static void stepper_command(char *args)
         long a = 0, b = 0;
         if (!strcmp(op, "info") && no_more_tokens(&cursor)) {
             if (!stationary() || !stepper_info()) echo("[STEP INFO] 请先停稳并确认驱动已失能\r\n");
+        } else if (!strcmp(op, "mark") && parse_long(next_token(&cursor), 0, 27984, &a) &&
+                   no_more_tokens(&cursor)) {
+            if (!stationary() || !stepper_mark_height((int32_t)a)) echo("[STEP] rejected\r\n");
         } else if (!strcmp(op, "limit") && parse_long(next_token(&cursor), 0, 5000, &a) &&
                    no_more_tokens(&cursor) && !stepper_busy()) {
             config_get()->step_limit_ma = (int32_t)a;
@@ -490,7 +546,7 @@ static void stepper_command(char *args)
         } else if (!strcmp(op, "reset") && no_more_tokens(&cursor)) {
             stepper_reset();
         } else {
-            echo("[错误] step [info|limit mA|move pulses rpm|stop|reset]\r\n");
+            echo("[错误] step [info|mark height_0.01mm|limit mA|move pulses rpm|stop|reset]\r\n");
         }
     }
     stepper_report();
@@ -643,6 +699,8 @@ static const command_t *find_command(const char *name)
 
 static void stop_all(void)
 {
+    route11_boot_cancel();
+    route11_abort("STOP", millis());
     teach_stop("STOP");
     stepper_stop();
     nav_stop();
@@ -658,6 +716,19 @@ static void execute(char *line)
     while (*p == ' ' || *p == '\t') p++;
     if (*p == '\0') return;
 
+    if (!strcmp(p, "r11?")) {
+        route11_report(millis());
+        return;
+    }
+    if (route11_active() && !strcmp(p, "~X")) {
+        stop_all();
+        return;
+    }
+    if (route11_active() && *p == '~') {
+        if (!strcmp(p, "~?")) teach_command(p);
+        else echo("[R11] BUSY\r\n");
+        return;
+    }
     if (*p == '~') {
         if (!strcmp(p, "~X")) {
             nav_stop();
@@ -679,6 +750,32 @@ static void execute(char *line)
     }
     if (teach_active()) {
         teach_stop("CONFLICT");
+        return;
+    }
+    if (!strcmp(name, "r11")) {
+        const char *op = next_token(&p);
+        if (op && !strcmp(op, "stop")) {
+            stop_all();
+        } else if (!op) {
+            route11_report(millis());
+        } else if (!no_more_tokens(&p)) {
+            echo("[R11] REJECTED\r\n");
+        } else if (!strcmp(op,"auto")) {
+            if (!route11_auto(millis(), stationary())) echo("[R11] REJECTED\r\n");
+        } else if (!strcmp(op,"start")) {
+            if (!route11_start(millis(), stationary())) echo("[R11] REJECTED\r\n");
+        } else {
+            echo("[R11] REJECTED\r\n");
+        }
+        return;
+    }
+    if (route11_active() && !strcmp(name, "pstop")) {
+        stop_all();
+        return;
+    }
+    if (route11_active() && strcmp(name,"t") && strcmp(name,"pose") &&
+        strcmp(name,"?") && strcmp(name,"h")) {
+        echo("[R11] BUSY\r\n");
         return;
     }
     const command_t *command = find_command(name);
@@ -708,11 +805,13 @@ void console_poll(void)
         const uint32_t drops = uart_rx_drop_count(CONSOLE_UART);
         if (drops != previous_drops) {
             previous_drops = drops;
+            route11_abort("UART", millis());
             line_overflow = true;
         }
         if (byte == '\r' || byte == '\n') {
             echo("\r\n");
             if (line_overflow) {
+                route11_abort("UART", millis());
                 if (teach_active()) teach_stop("UART");
                 if (line_length == 1U && (line_buffer[0] == 'S' || line_buffer[0] == 's')) {
                     line_buffer[1] = '\0';

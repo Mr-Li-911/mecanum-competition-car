@@ -17,13 +17,22 @@ static char leg[150];
 static inertial_t ins;
 static speed_ctrl_t ctrl;
 static uint32_t now;
-static int vx, brakes;
+static int vx, brakes, turn;
+int16_t motion_heading_hold(int32_t reference) {
+    return reference - (int32_t)(ins.yaw * 10);
+}
 static char last[210];
 uint32_t millis(void){return now;}
 void imu_set_mount(const mounting_t *m){(void)m;ins.ready=false;}
 const mounting_t *imu_mount(void){return &ins.mount;}
 bool imu_setup(unsigned s){ins.ready=(s==2);return true;}
 bool imu_ok(void){return ins.ready;}
+bool imu_displacement_ok(void){return ins.ready;}
+const imu_health_t zero_health;
+const imu_health_t *imu_health(void){return &zero_health;}
+const char *imu_heading_fault_name(void){return "HEADING";}
+const char *imu_displacement_fault_name(void){return "DISPLACEMENT";}
+void imu_set_motion_phase(const char *phase){(void)phase;}
 const inertial_t *imu_data(void){return &ins;}
 int32_t imu_rate_d10(void){return 0;}
 int32_t imu_yaw_d10(void){return 0;}
@@ -38,7 +47,7 @@ void speed_ctrl_set_start_boost(bool enabled){(void)enabled;}
 int32_t encoder_get_rpm(uint8_t i){(void)i;return 0;}
 int16_t motor_get_duty(uint8_t i){(void)i;return 0;}
 void chassis_stop(void){vx=0;brakes++;}
-void chassis_set_velocity(int16_t x,int16_t y,int16_t w){(void)y;(void)w;vx=x;}
+void chassis_set_velocity(int16_t x,int16_t y,int16_t w){(void)y;turn=w;vx=x;}
 void log_printf(const char *fmt,...){va_list va;va_start(va,fmt);vsnprintf(last,sizeof last,fmt,va);va_end(va);if(!strncmp(last,"#L,",3)) snprintf(leg,sizeof leg,"%.149s",last);}
 static unsigned session,number;
 static void tick(unsigned ms,bool down){(void)down; now+=ms;ins.leg_ms+=ms;teach_poll();}
@@ -69,8 +78,12 @@ int main(void) {
     tick(399,false);assert(!vx && !teach_active());
     send_axis('F');assert(!teach_active());
     arm();send_axis('F');tick(10,false);teach_command("~V00000001F100");assert(!vx&&!teach_active());
-    arm();send_axis('F');tick(10,false);ins.ready=false;tick(1,false);
-    assert(vx&&teach_active());teach_stop("STOP");ins.ready=true;
+    ins.yaw=15;
+    arm();send_axis('F');tick(10,false);assert(!turn);
+    ins.yaw=18;tick(40,false);assert(turn<0 && -turn<=vx/3);
+    ins.yaw=12;tick(40,false);assert(turn>0 && turn<=vx/3);
+    ins.ready=false;tick(40,false);
+    assert(!vx&&!teach_active());ins.ready=true;ins.yaw=0;
     arm();send_axis('F');tick(1,false);
     for(int i=1;i<=8;i++){ins.x=10*i;tick(100,false);send_axis('F');}
     int b=brakes;send_axis('S');assert(!vx&&brakes>b);

@@ -14,6 +14,7 @@ uint32_t millis(void) { return tick; }
 uint32_t uart_rx_last_tick(uart_id_t id) { assert(id==UART_ID_USART3); return rx_time; }
 uint32_t uart_rx_drop_count(uart_id_t id) { assert(id==UART_ID_USART3); return drops; }
 void uart_init(uart_id_t id,uint32_t baud) { assert(id==UART_ID_USART3 && baud==115200); }
+void uart_rx_clear(uart_id_t id) { assert(id==UART_ID_USART3); input=""; }
 void uart_write_str(uart_id_t id,const char *s)
 {
     assert(id==UART_ID_USART3 && strlen(s)<sizeof(sent));
@@ -40,11 +41,92 @@ static void feed(const char *text)
     input=text;
     do k230_poll(); while (*input);
 }
+static void test_zones(void)
+{
+    drops = 0;
+    k230_init();
+    assert(k230_zone_sequence() == 0 && !k230_zone());
+    assert(!k230_ready() && !k230_zone_begin());
+    feed("READY\n");
+    assert(k230_ready());
+    assert(!k230_zone());
+    feed("OK BLACK\n");
+    assert(!k230_zone());
+    feed("LEFT\n");
+    assert(k230_zone() == 2);
+    uint32_t sequence = k230_zone_sequence();
+    feed("OK BLACK\n");
+    assert(k230_zone_sequence() == sequence && k230_zone() == 2);
+    feed("RIGHT\n");
+    assert(k230_zone() == 1 && k230_zone_sequence() > sequence);
+    feed("LEFT\nRIGHT\n");
+    assert(!k230_zone() && k230_state() == K_IDLE);
+    feed("RIGHT\n");
+    assert(k230_zone() == 1);
+    assert(k230_zone_begin());
+    ++drops;
+    feed("RIGHT\n");
+    assert(!k230_zone());
+    feed("BAD_VALUE\n");
+    assert(!k230_zone());
+    k230_zone_end();
+    feed("READY\n");
+    assert(!k230_zone());
+    assert(!k230_request("START"));
+    assert(k230_request("STOP"));
+    feed("OK STOP\n");
+    assert(k230_state() == K_IDLE);
+}
+
+static void test_requested_zones(void)
+{
+    tick = 100;
+    k230_init();
+    assert(!k230_zone_begin());
+    feed("READY\n");
+    feed("LE");
+    assert(k230_zone_begin() && !strcmp(sent,"START 00000065\n"));
+    assert(!k230_zone_begin());
+    uint32_t seq = k230_zone_sequence();
+    feed("LEFT\nRIGHT\nZONE 00000064 LEFT\n");
+    assert(k230_zone_sequence() == seq && !k230_zone());
+    feed("ZONE 00000065 RI");
+    assert(k230_zone_sequence() == seq);
+    feed("GHT\r\n");
+    assert(k230_zone() == 1 && k230_zone_sequence() == seq + 1);
+    k230_zone_end();
+    assert(k230_zone_begin() && !strcmp(sent,"START 00000066\n"));
+    feed("ZONE 00000066 LEFT\n");
+    assert(k230_zone() == 2);
+    k230_zone_end();
+    assert(k230_zone_begin());
+    k230_zone_end();
+    assert(!strcmp(sent,"STOP\n"));
+    assert(k230_zone_begin());
+    feed("ZONE 00000067 LEFT\n");
+    assert(!k230_zone());
+    feed("ZONE 00000068 LEFT\nZONE 00000068 RIGHT\n");
+    assert(!k230_zone());
+    k230_zone_end();
+    assert(k230_zone_begin());
+    seq = k230_zone_sequence();
+    feed("ZONE 00000069 UNKNOWN\nZONE 00000069 LEFT\n");
+    assert(k230_zone_sequence() != seq && !k230_zone());
+    k230_zone_end();
+    assert(k230_zone_begin());
+    ++drops;
+    feed("\nZONE 0000006A LEFT\n");
+    assert(!k230_zone());
+    k230_zone_end();
+    puts("PASS: requested zones, stale replies, cancellation, conflicts, invalid data");
+}
+
 static void test_camera(void)
 {
     k230_sample_t s;
     k230_init();
     feed("READY\nCMD: TRA1/TRA2/TRA3 -> color ; YOLO -> target ; STOP\nBAD_LINE\n");
+    assert(k230_ready());
     assert(!sent[0] && !k230_request("TRA") && !k230_request("TRA4") && !k230_request("S"));
     assert(k230_request("TRA2") && !strcmp(sent,"TRA2\n"));
     feed("COLOR 2 MOVE -12.5 8.0 STOP\nOK TRA1\n");
@@ -74,6 +156,16 @@ static void test_camera(void)
     tick+=3100;
     feed("MOVE -8.0 3.5\nINFO demo\n");
     assert(k230_latest(&s) && s.dx10==-80 && s.dy10==35 && !s.color);
+    assert(k230_request("YOLO"));
+    feed("COARSE 2 -8.0 3.5\n");
+    assert(k230_latest(&s) && s.color==2 && s.coarse && s.dx10==-80 && s.dy10==35);
+    assert(k230_request("YOLO"));
+    feed("CENTER 3 0.0 -2.5\n");
+    assert(k230_latest(&s) && s.color==3 && !s.coarse && s.dy10==-25);
+    assert(k230_request("YOLO"));
+    feed("COARSE 0 1 2\n");
+    assert(k230_state()==K_WAIT_YOLO && !k230_latest(&s));
+    feed("NO_TARGET\n");
     assert(k230_request("YOLO") && !k230_latest(&s));
     feed("MOVE 12.0 2.0 STOP\nMOVE -1 0.01\nMOVE nan 1\nMOVE 999999999999 0\n");
     assert(!k230_latest(&s));
@@ -163,4 +255,4 @@ static void test_bridge(void)
     assert(!competition_get_task(&task));
     puts("PASS: scan ID, CRC, preview, timeout and invalidation");
 }
-int main(void) { test_plan(); test_bridge(); test_camera(); }
+int main(void) { test_plan(); test_bridge(); test_camera(); test_zones(); test_requested_zones(); }
