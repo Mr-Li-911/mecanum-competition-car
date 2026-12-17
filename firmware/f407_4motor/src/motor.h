@@ -13,18 +13,21 @@ void motor_init(void);
 /**
  * 设置某个电机的输出。
  * @param idx  0..3（对应电机 1..4）
- * @param duty -1000..+1000，正=正转，负=反转，0=停止（滑行）
+ * @param duty -1000..+1000，正=正转，负=反转，低于死区=释放（滑行）
  */
 void motor_set_duty(uint8_t idx, int16_t duty);
 
 /** 读取当前设定值（-1000..1000） */
 int16_t motor_get_duty(uint8_t idx);
 
-/** 全部停止（滑行） */
+/** 全部停止并短接抱死（IN1=IN2=高） */
 void motor_stop_all(void);
 
 /** 全部刹车（两输入皆高） */
 void motor_brake_all(void);
+
+/** 单路刹车（两输入皆高），占空比记录清零 */
+void motor_brake(uint8_t idx);
 
 /** 方向反转设置（接线红白对调后可用软件纠正） */
 void motor_set_reversed(uint8_t idx, bool reversed);

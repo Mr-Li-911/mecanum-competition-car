@@ -108,7 +108,7 @@ void speed_ctrl_update(uint32_t ms)
             if (actual > -DEADZONE_RPM && actual < DEADZONE_RPM) {
                 s_c[i].integral = 0;
                 s_c[i].duty = 0;
-                motor_set_duty(i, 0);
+                motor_brake(i);       /* 正常停车：短接抱死，不是自由滑行 */
                 g_speed_duty[i] = 0;
                 continue;
             }

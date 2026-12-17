@@ -16,6 +16,69 @@ static struct quirc_data payload;
 static struct quirc *decoder;
 static atomic_int camera_state;
 static atomic_uint frames;
+static atomic_bool streaming;
+static uint32_t stream_seq;
+#define SNAPSHOT_REQUEST UINT32_MAX
+#define STREAM_WAKE_REQUEST (UINT32_MAX-1U)
+#define PREVIEW_W 160U
+#define PREVIEW_H 120U
+static uint8_t preview_pixels[PREVIEW_W*PREVIEW_H];
+
+static void put_u16le(uint8_t *p,uint16_t v)
+{
+    p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8);
+}
+static void put_u32le(uint8_t *p,uint32_t v)
+{
+    p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8); p[2]=(uint8_t)(v>>16); p[3]=(uint8_t)(v>>24);
+}
+
+/* 2x2 average QVGA grayscale to a 160x120 focusing preview; returns rolling checksum. */
+static uint32_t make_preview(const camera_fb_t *fb)
+{
+    uint32_t sum=0;
+    size_t k=0;
+    for (unsigned y=0;y<PREVIEW_H;y++) {
+        const uint8_t *r0=fb->buf+(2U*y)*320U;
+        const uint8_t *r1=r0+320U;
+        for (unsigned x=0;x<PREVIEW_W;x++) {
+            uint8_t v=(uint8_t)(((unsigned)r0[2U*x]+r0[2U*x+1U]+r1[2U*x]+r1[2U*x+1U]+2U)>>2);
+            preview_pixels[k++]=v;
+            sum=(sum<<5)-sum+v;
+        }
+    }
+    return sum;
+}
+
+/* One 160x120 preview frame for focusing over the USB-UART:
+ * 24-byte little-endian header "CAM1", u16 w, u16 h, u32 seq, u32 ms,
+ * u32 payload_len, u32 rolling checksum; then GRAY8 rows. Each output pixel
+ * is the 2x2 average of the original QVGA grayscale frame. */
+static void stream_preview_once(void)
+{
+    camera_fb_t *fb=esp_camera_fb_get();
+    bool valid=fb && fb->format==PIXFORMAT_GRAYSCALE && fb->width==320 &&
+               fb->height==240 && fb->len==320U*240U;
+    if (!valid) {
+        camera_state=3;
+        if (fb) esp_camera_fb_return(fb);
+        vTaskDelay(pdMS_TO_TICKS(20));
+        return;
+    }
+    camera_state=2;
+    frames++;
+    uint32_t sum=make_preview(fb);
+    esp_camera_fb_return(fb);
+    uint8_t header[24]={'C','A','M','1'};
+    put_u16le(header+4,PREVIEW_W);
+    put_u16le(header+6,PREVIEW_H);
+    put_u32le(header+8,++stream_seq);
+    put_u32le(header+12,(uint32_t)(xTaskGetTickCount()*portTICK_PERIOD_MS));
+    put_u32le(header+16,(uint32_t)sizeof preview_pixels);
+    put_u32le(header+20,sum);
+    uart_write_bytes(UART_NUM_0,(const char *)header,sizeof header);
+    uart_write_bytes(UART_NUM_0,(const char *)preview_pixels,sizeof preview_pixels);
+}
 
 void scanner_status(void)
 {
@@ -84,13 +147,47 @@ static void scan_task(void *unused)
                  probe->height==240 && probe->len==320*240 ? 2 : 3;
     if (camera_state==2) frames++;
     if (probe) esp_camera_fb_return(probe);
-    uint32_t id;
-    while (xQueueReceive(requests,&id,portMAX_DELAY)==pdTRUE) {
+    for (;;) {
+        if (atomic_load(&streaming)) {
+            stream_preview_once();
+            continue;
+        }
+        uint32_t id;
+        if (xQueueReceive(requests,&id,pdMS_TO_TICKS(20U))!=pdTRUE) continue;
+        if (id==STREAM_WAKE_REQUEST) continue;
+        if (id==SNAPSHOT_REQUEST) {
+            camera_fb_t *fb=esp_camera_fb_get();
+            bool valid=fb && fb->format==PIXFORMAT_GRAYSCALE && fb->width==320 &&
+                       fb->height==240 && fb->len==320*240;
+            if (!fb) camera_state=3;
+            else if (!valid) camera_state=3;
+            else camera_state=2;
+            if (!valid) {
+                const char *err="[IMG] NO_FRAME\r\n";
+                ble_send((const uint8_t *)err,strlen(err));
+                if (fb) esp_camera_fb_return(fb);
+                continue;
+            }
+            frames++;
+            uint32_t sum=make_preview(fb);
+            esp_camera_fb_return(fb);
+            char head[96];
+            int n=snprintf(head,sizeof head,"[IMG] GRAY8 %ux%u LEN=%u SUM=%08lX\r\n",
+                           (unsigned)PREVIEW_W,(unsigned)PREVIEW_H,(unsigned)sizeof preview_pixels,
+                           (unsigned long)sum);
+            if (n>0 && n<(int)sizeof head) {
+                ble_send((const uint8_t *)head,(size_t)n);
+                ble_send(preview_pixels,sizeof preview_pixels);
+                const char *end="\r\n[IMG_END]\r\n";
+                ble_send((const uint8_t *)end,strlen(end));
+            }
+            continue;
+        }
         TickType_t start=xTaskGetTickCount();
         char last[16]={0}, now[16], line[35];
         camera_fb_t *old=esp_camera_fb_get(); /* discard pre-request image */
         if (old) esp_camera_fb_return(old);
-        while (xTaskGetTickCount()-start < pdMS_TO_TICKS(7000)) {
+        while (xTaskGetTickCount()-start < pdMS_TO_TICKS(7000) && !atomic_load(&streaming)) {
             if (uxQueueMessagesWaiting(requests)) break;
             if (!read_frame(now)) last[0]=0;
             else if (!strcmp(last,now) && scan_reply_format(line,id,now)) {
@@ -114,4 +211,17 @@ void scanner_start(void)
 void scanner_request(uint32_t id)
 {
     if (requests) xQueueOverwrite(requests,&id);
+}
+void scanner_snapshot_request(void)
+{
+    uint32_t id=SNAPSHOT_REQUEST;
+    if (requests) xQueueOverwrite(requests,&id);
+}
+void scanner_stream_set(bool enable)
+{
+    atomic_store(&streaming,enable);
+    if (enable && requests) {
+        uint32_t id=STREAM_WAKE_REQUEST;
+        xQueueOverwrite(requests,&id);
+    }
 }

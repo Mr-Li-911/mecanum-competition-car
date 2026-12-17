@@ -17,7 +17,7 @@
 | 里程与航向 | [运动控制](firmware/f407_4motor/src/motion.c)、[梯形速度规划](firmware/f407_4motor/src/profile.c)、[IMU](firmware/f407_4motor/src/imu.c) |
 | 取放和视觉 | [舵机](firmware/f407_4motor/src/servo.c)、[X42S](firmware/f407_4motor/src/stepper.c)、[K230 协议](firmware/f407_4motor/src/k230.c)、[任务预览](firmware/f407_4motor/src/competition.c) |
 | ESP32-S3 | [蓝牙串口](esp32/qr_bridge/main/ble.c)、[OV2640 扫码](esp32/qr_bridge/main/scan.c) |
-| 调试工具 | [单段监控](tools/field_trial.py)、[路线净距估算](tools/check_field.py)、[本地舵机斜坡](tools/gimbal_ramp.py)、[测试入口](tools/test_all.py) |
+| 调试工具 | [单段监控](tools/field_trial.py)、[路线净距估算](tools/check_field.py)、[本地舵机斜坡](tools/gimbal_ramp.py)、[BLE截图](tools/cam_snapshot.py)、[USB实时预览](tools/cam_preview.py)、[测试入口](tools/test_all.py) |
 
 ### 先在电脑上运行
 

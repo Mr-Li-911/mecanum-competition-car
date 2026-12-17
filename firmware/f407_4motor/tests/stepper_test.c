@@ -9,7 +9,7 @@
 
 static cfg_t cfg;
 static uint32_t tick, rx_tick;
-static uint8_t rx[64], rx_head, rx_tail, flags, drop;
+static uint8_t rx[64], rx_head, rx_tail, flags, drop, drop_once;
 static unsigned moves, stops, disables;
 static bool info_only;
 static int32_t pos;
@@ -71,6 +71,7 @@ void uart_write(uart_id_t id, const uint8_t *tx, uint32_t n)
     default: assert(0);
     }
     rx_tick=tick; rx_tail=rx_head=0;
+    if (drop_once==tx[1]) { drop_once=0; return; }
     if (drop==tx[1]) return;
     p[len-1]=0x6b;
     memcpy(rx,tx,n); /* transceiver local echo */
@@ -119,8 +120,21 @@ int main(void)
     assert(moves==3); /* no duplicate move on a lost ACK */
     expect_fault("RS485_OR_ACK");
 
-    drop=0x36; assert(stepper_move(-3200,30)); advance(450);
-    assert(moves==3);
+    /* A single lost read-only position reply is retried without stopping motion. */
+    stepper_report();
+    assert(strstr(status,"retries=0"));
+    drop_once=0x36; assert(stepper_move(3200,30)); advance(300);
+    stepper_report();
+    assert(!strstr(status,"fault=RS485_OR_ACK") && strstr(status,"retries=1"));
+    assert(moves==4 && stepper_busy());
+    advance(600);
+    expect_fault("NO_ENCODER_PROGRESS"); /* no position feedback was injected */
+
+    /* Repeated loss of a read-only reply still latches and disables. */
+    drop=0x36; assert(stepper_move(-3200,30)); advance(700);
+    stepper_report();
+    assert(moves==4); /* failed during position read, before ST_MOVE */
+    assert(strstr(status,"retries=3")); /* one earlier + two exhausted here */
     expect_fault("RS485_OR_ACK");
 
     assert(stepper_move(-3200,30)); advance(150);
@@ -160,5 +174,48 @@ int main(void)
     assert(stepper_move(-3200,30)); advance(150);
     pos-=65536; advance(700); /* never asserted reached */
     expect_fault("NO_ENCODER_PROGRESS");
+
+    /* Mid-move RS485 loss: stop/disable is confirmed first; after the link
+     * returns, the firmware reads actual position and moves only the remainder. */
+    drop=0; drop_once=0; flags=0; current=0; pos=0;
+    unsigned before_recover=moves;
+    assert(stepper_move(3200,30));
+    advance(150+60+50); /* receive/verify config, enable, issue MOVE */
+    assert(moves==before_recover+1 && stepper_busy());
+    pos=40000;
+    drop=0x36;
+    int guard=0;
+    do { advance(1); stepper_report(); } while(!strstr(status,"fault=RS485_OR_ACK") && ++guard<1000);
+    assert(strstr(status,"fault=RS485_OR_ACK"));
+    /* Driver may still have been moving during the failed status reads. */
+    pos=40000;
+    drop=0;               /* link comes back during shutdown/recovery */
+    advance(500);
+    stepper_report();
+    assert(strstr(status,"fault=none") && strstr(status,"auto=1") && stepper_busy());
+    assert(moves==before_recover+2); /* one original, one remainder-only resume */
+    assert(strstr(status,"start=40000 target=65538"));
+    pos=65538; flags|=2; advance(220);
+    stepper_report();
+    assert(!stepper_busy() && strstr(status,"fault=none") && strstr(status,"auto=1"));
+
+    /* If the link remains down through the bounded reconnect attempts, it
+     * stays latched and never emits another motion command. */
+    stepper_reset(); advance(200);
+    flags=0; pos=0; drop=0; drop_once=0;
+    before_recover=moves;
+    assert(stepper_move(3200,30));
+    advance(260);
+    assert(moves==before_recover+1);
+    pos=12345;
+    drop=0x36;
+    guard=0;
+    do { advance(1); stepper_report(); } while(!strstr(status,"fault=RS485_OR_ACK") && ++guard<1000);
+    assert(strstr(status,"fault=RS485_OR_ACK"));
+    advance(2200); /* keep read position replies lost through all reconnect tries */
+    stepper_report();
+    assert(strstr(status,"state=latched") && strstr(status,"fault=RS485_OR_ACK"));
+    assert(!stepper_busy() && moves==before_recover+1);
+    drop=0;
     puts("PASS: startup, current cap, stall, overcurrent, lost ACK, timeout, signed moves, settling and fault reset");
 }

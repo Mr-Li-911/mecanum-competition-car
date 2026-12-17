@@ -12,8 +12,24 @@
 #include "nav.h"
 #include <stdlib.h>
 
-#define LINK_MS 450U
+#ifndef TRIAL_LINK_MS
+#define TRIAL_LINK_MS 450U
+#endif
+#define LINK_MS TRIAL_LINK_MS
 #define TEST_CAP_RPM 48
+/* Normal acceptance is strict. A diagnostic build may widen only the
+ * translation corridor/target tolerance to measure how far the open-loop
+ * chassis actually goes; heading, lateral, link-loss, stall and timeout
+ * guards remain active. */
+#ifndef TRIAL_TRANSLATE_OVERRUN_MM
+#define TRIAL_TRANSLATE_OVERRUN_MM 20
+#endif
+#ifndef TRIAL_TRANSLATE_DONE_MM
+#define TRIAL_TRANSLATE_DONE_MM 6
+#endif
+#ifndef TRIAL_TRANSLATE_STALL_MM
+#define TRIAL_TRANSLATE_STALL_MM 5
+#endif
 static uint32_t beat, began, limit, progress;
 static int32_t prev, x0, y0, h0, goal, old_cap;
 static char op='-';
@@ -98,12 +114,13 @@ void trial_tick(void)
         if (abs(dx)>25 || abs(dy)>25 || forward<-40 || forward>abs(target)+80) {
             trial_stop("TURN_ERR"); return;
         }
-    } else if (abs(h-h0)>35 || abs(op=='X'?dy:dx)>15 || forward<-12 || forward>abs(target)+20) {
+    } else if (abs(h-h0)>35 || abs(op=='X'?dy:dx)>15 || forward<-12 ||
+               forward>abs(target)+TRIAL_TRANSLATE_OVERRUN_MM) {
         trial_stop("OFF_LINE"); return;
     }
     if (motion_busy()) {
         if (abs(along-prev)>=2) { prev=along; progress=now; }
-        if (now-progress>1200U && abs(target-along)>(op=='T'?10:5)) trial_stop("STALL");
+        if (now-progress>1200U && abs(target-along)>(op=='T'?10:TRIAL_TRANSLATE_STALL_MM)) trial_stop("STALL");
         return;
     }
     if ((op=='T' && g_motion_turn_timeout) || (op!='T' && g_motion_move_stalled)) {
@@ -112,5 +129,5 @@ void trial_tick(void)
     for (unsigned i=0;i<4;i++) {
         if (abs(encoder_get_rpm(i))>2) { settled=0; return; }
     }
-    if (++settled>=4) trial_stop(abs(target-along)<=(op=='T'?10:6)?"DONE":"MISS");
+    if (++settled>=4) trial_stop(abs(target-along)<=(op=='T'?10:TRIAL_TRANSLATE_DONE_MM)?"DONE":"MISS");
 }

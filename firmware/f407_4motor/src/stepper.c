@@ -12,6 +12,7 @@
 typedef enum {
     ST_IDLE, ST_CONFIG, ST_LIMIT, ST_VERIFY_LIMIT, ST_STATUS, ST_CURRENT, ST_POSITION, ST_ENABLE,
     ST_MOVE, ST_MONITOR, ST_STOP, ST_DISABLE, ST_CHECK_OFF, ST_LATCHED,
+    ST_RECOVER_STATUS, ST_RECOVER_POSITION,
     ST_INFO_CFG, ST_INFO_HOME, ST_INFO_IO
 } phase_t;
 static phase_t phase;
@@ -25,6 +26,22 @@ static int64_t start_position, settle_anchor, tolerance;
 static uint8_t settled;
 static uint16_t speed, limit_ma, actual_ma;
 static uint8_t flags;
+/* A read-only telemetry frame may be dropped without invalidating motion.
+ * Retry only these idempotent queries; never retry MOVE/ENABLE/LIMIT writes. */
+#define IO_RETRY_LIMIT   2U
+#define IO_RETRY_DELAY_MS 4U
+static uint8_t io_retry_count;
+static uint32_t io_retries_total;
+/* After a mid-move RS485 timeout the drive is stopped and disabled first.
+ * Only a confirmed-disabled, responding driver may be asked to finish the
+ * remaining relative distance. Writes are never blindly replayed. */
+#define RECOVER_INITIAL_DELAY_MS 60U
+#define RECOVER_RETRY_MS         25U
+#define RECOVER_MAX_ATTEMPTS      8U
+#define AUTO_RESUME_MAX           3U
+#define RESUME_MAX_RPM           60U
+static bool auto_resume_eligible;
+static uint8_t recover_attempts, auto_resume_count;
 
 static uint16_t be16(const uint8_t *p) { return (uint16_t)((p[0]<<8) | p[1]); }
 
@@ -40,6 +57,8 @@ static void trip(const char *why)
 {
     if (!fault) {
         fault = why;
+        auto_resume_eligible = running && !strcmp(why,"RS485_OR_ACK") &&
+                               auto_resume_count < AUTO_RESUME_MAX;
         log_printf("[STEP] fault=%s; stopping and disabling drive\r\n", why);
     }
     running = false;
@@ -84,6 +103,8 @@ static void issue(void)
         request(0xfd, (uint8_t[]){pulses<0,speed>>8,speed,80,
                 mag>>24,mag>>16,mag>>8,mag,2,0}, 10, 4); break;
     case ST_STOP: request(0xfe, (uint8_t[]){0x98,0}, 2, 4); break;
+    case ST_RECOVER_STATUS: request(0x3a, NULL, 0, 4); break;
+    case ST_RECOVER_POSITION: request(0x36, NULL, 0, 8); break;
     default: break;
     }
 }
@@ -94,6 +115,27 @@ static void failed_reply(void)
     if (phase>=ST_INFO_CFG) {
         log_printf("[STEP INFO] no valid reply cmd=0x%02X\r\n",tx[1]);
         schedule(fault ? ST_LATCHED : ST_IDLE,0);
+        return;
+    }
+    if (phase==ST_STATUS || phase==ST_CURRENT || phase==ST_POSITION) {
+        if (io_retry_count < IO_RETRY_LIMIT) {
+            io_retry_count++;
+            io_retries_total++;
+            log_printf("[STEP] read retry %u/%u cmd=0x%02X\r\n",
+                       (unsigned)io_retry_count,(unsigned)IO_RETRY_LIMIT,(unsigned)tx[1]);
+            schedule(phase,IO_RETRY_DELAY_MS);
+            return;
+        }
+    }
+    if (phase==ST_RECOVER_STATUS || phase==ST_RECOVER_POSITION) {
+        if (++recover_attempts < RECOVER_MAX_ATTEMPTS) {
+            log_printf("[STEP] reconnect retry %u/%u\r\n",
+                       (unsigned)recover_attempts,(unsigned)RECOVER_MAX_ATTEMPTS);
+            schedule(ST_RECOVER_STATUS,RECOVER_RETRY_MS);
+        } else {
+            auto_resume_eligible=false;
+            schedule(ST_LATCHED,0);
+        }
         return;
     }
     if (phase == ST_STOP) { schedule(ST_DISABLE, 0); return; }
@@ -154,6 +196,7 @@ static void handle_position(const uint8_t *p)
 
 static void reply(const uint8_t *p)
 {
+    io_retry_count = 0U;
     switch (phase) {
     /* Diagnostic requests never enter the configuration/enable/move path.
        A reported current limit is not a motor nameplate rating. */
@@ -220,7 +263,69 @@ static void reply(const uint8_t *p)
         energized = false;
         if (reset_requested && !(flags & 0xbcU)) fault = NULL;
         reset_requested = false;
-        schedule(fault ? ST_LATCHED : ST_IDLE, 0); break;
+        if (fault) {
+            if (auto_resume_eligible && !strcmp(fault,"RS485_OR_ACK") &&
+                auto_resume_count < AUTO_RESUME_MAX) {
+                recover_attempts = 0U;
+                schedule(ST_RECOVER_STATUS,RECOVER_INITIAL_DELAY_MS);
+            } else {
+                schedule(ST_LATCHED,0);
+            }
+        } else {
+            schedule(ST_IDLE,0);
+        }
+        break;
+    case ST_RECOVER_STATUS:
+        flags = p[2];
+        if ((flags & 0xbcU) || (flags & 1U)) {
+            log_printf("[STEP] reconnect rejected: flags=0x%02X\r\n",flags);
+            auto_resume_eligible=false;
+            schedule(ST_LATCHED,0);
+        } else {
+            schedule(ST_RECOVER_POSITION,1);
+        }
+        break;
+    case ST_RECOVER_POSITION: {
+        if (p[2] > 1U) {
+            auto_resume_eligible=false;
+            schedule(ST_LATCHED,0);
+            break;
+        }
+        uint32_t mag=((uint32_t)p[3]<<24)|((uint32_t)p[4]<<16)|((uint32_t)p[5]<<8)|p[6];
+        position=p[2]?-(int64_t)mag:(int64_t)mag;
+        int64_t delta=target-position;
+        int64_t scaled=delta*3200;
+        int64_t rem64=(scaled>=0)?(scaled+32768)/65536:(scaled-32768)/65536;
+        if (llabs(delta)<=tolerance) {
+            log_printf("[STEP] auto-recovered: already at target, error=%ld counts\r\n",(long)delta);
+            fault=NULL;
+            auto_resume_eligible=false;
+            energized=false;
+            schedule(ST_IDLE,0);
+            break;
+        }
+        if (!auto_resume_eligible || !fault || strcmp(fault,"RS485_OR_ACK") ||
+            auto_resume_count>=AUTO_RESUME_MAX || (rem64!=0 && (rem64>0)!=(pulses>0)) ||
+            llabs(rem64)>llabs((int64_t)pulses) || llabs(rem64)>32000 ||
+            (rem64!=0 && llabs(rem64)<8)) {
+            log_printf("[STEP] reconnect valid, remaining=%ld pulses not auto-resumed\r\n",(long)rem64);
+            auto_resume_eligible=false;
+            schedule(ST_LATCHED,0);
+            break;
+        }
+        pulses=(int32_t)rem64;
+        if (speed>RESUME_MAX_RPM) speed=RESUME_MAX_RPM;
+        timeout_ms=2000U+(uint32_t)((uint64_t)labs(pulses)*90000U/(3200U*speed));
+        auto_resume_count++;
+        fault=NULL;
+        running=false;
+        io_retry_count=0U;
+        energized=true;
+        log_printf("[STEP] auto-resume remaining=%ld pulses at %u RPM attempt=%u/%u\r\n",
+                   (long)pulses,(unsigned)speed,(unsigned)auto_resume_count,(unsigned)AUTO_RESUME_MAX);
+        schedule(ST_CONFIG,0);
+        break;
+    }
     default: break;
     }
 }
@@ -252,7 +357,7 @@ void stepper_poll(void)
         if (n == expected+4U && p[expected]==1 && p[expected+1]==0xfd &&
             p[expected+2]==0x9f && p[expected+3]==0x6b) n -= 4;
         if (n == expected && p[0] == 1 && p[1] == tx[1] && p[n-1] == 0x6b) {
-            if (expected == 4 && phase != ST_STATUS && phase != ST_CHECK_OFF &&
+            if (expected == 4 && phase != ST_STATUS && phase != ST_RECOVER_STATUS && phase != ST_CHECK_OFF &&
                 phase != ST_INFO_IO && p[2] != 2) failed_reply();
             else reply(p);
             return;
@@ -290,6 +395,10 @@ bool stepper_move(int32_t requested, uint16_t rpm)
         requested < -32000 || requested > 32000 || labs(requested) < 8) return false;
     limit_ma = (uint16_t)ma;
     pulses = requested; speed = rpm;
+    io_retry_count = 0U;
+    auto_resume_count = 0U;
+    auto_resume_eligible = false;
+    recover_attempts = 0U;
     timeout_ms = 2000U + (uint32_t)((uint64_t)labs(pulses)*90000U/(3200U*speed));
     schedule(ST_CONFIG, 0);
     return true;
@@ -298,12 +407,15 @@ bool stepper_move(int32_t requested, uint16_t rpm)
 void stepper_stop(void)
 {
     running = false;
+    auto_resume_eligible = false;
     schedule(ST_STOP, 0);
 }
 
 void stepper_reset(void)
 {
     if (stepper_busy()) return;
+    auto_resume_eligible = false;
+    auto_resume_count = 0U;
     reset_requested = true;
     schedule(ST_STOP, 0);
 }
@@ -312,8 +424,10 @@ void stepper_report(void)
 {
     static const char *const names[] = {"idle","config","limit","verify_limit","status","current",
         "position","enable","move","monitor","stop","disable","check_off","latched",
+        "recover_status","recover_position",
         "read_cfg","read_home","read_io"};
-    log_printf("[STEP] state=%s busy=%u fault=%s flags=0x%02X current=%u mA limit=%ld effective=%u mA pos=%ld raw start=%ld target=%ld\r\n",
+    log_printf("[STEP] state=%s busy=%u fault=%s flags=0x%02X current=%u mA limit=%ld effective=%u mA pos=%ld raw start=%ld target=%ld retries=%lu auto=%u\r\n",
         names[phase], (unsigned)stepper_busy(), fault ? fault : "none", flags, actual_ma,
-        (long)config_get()->step_limit_ma, limit_ma, (long)position, (long)start_position, (long)target);
+        (long)config_get()->step_limit_ma, limit_ma, (long)position, (long)start_position, (long)target,
+        (unsigned long)io_retries_total,(unsigned)auto_resume_count);
 }
