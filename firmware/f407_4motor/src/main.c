@@ -1,4 +1,4 @@
-#define APP_VERSION "1.5.0-odo26"
+#define APP_VERSION "1.5.0-odo27"
 
 #include <stdlib.h>
 
@@ -32,16 +32,57 @@ static void led_init(void)
     GPIOC->BSRR = 1UL << 13U;
 }
 
-/* PE2: normally open button to GND. PE3: active-high lamp driver. */
+/* PE2: normally open button to GND. PE3: 16-pixel WS2812 data input. */
 static void panel_init(void)
 {
     RCC->AHB1ENR |= RCC_AHB1ENR_GPIOEEN;
     GPIOE->BSRR = GPIO_BSRR_BR3;
     GPIOE->OTYPER &= ~GPIO_OTYPER_OT_3;
+    GPIOE->OSPEEDR |= GPIO_OSPEEDR_OSPEED3;
     GPIOE->PUPDR = (GPIOE->PUPDR & ~(GPIO_PUPDR_PUPDR2 | GPIO_PUPDR_PUPDR3)) |
                    GPIO_PUPDR_PUPDR2_0;
     GPIOE->MODER = (GPIOE->MODER & ~(GPIO_MODER_MODER2 | GPIO_MODER_MODER3)) |
                    GPIO_MODER_MODER3_0;
+}
+
+/* 168 MHz core, 800 kbit/s. Send one pixel per critical section (~30 us)
+ * so a UART byte arriving at 115200 baud can be serviced between pixels. */
+static void ring_frame(bool on)
+{
+    enum { PIXELS = 16, BIT_CYCLES = 210, ZERO_HIGH = 52, ONE_HIGH = 113 };
+    const uint32_t grb = on ? 0x101010U : 0U;
+    const uint32_t mask = __get_PRIMASK();
+    for (unsigned pixel = 0; pixel < PIXELS; ++pixel) {
+        __disable_irq();
+        for (uint32_t bit = 1U << 23; bit; bit >>= 1) {
+            const uint32_t high = (grb & bit) ? ONE_HIGH : ZERO_HIGH;
+            const uint32_t start = DWT->CYCCNT;
+            GPIOE->BSRR = GPIO_BSRR_BS3;
+            while (DWT->CYCCNT - start < high) {}
+            GPIOE->BSRR = GPIO_BSRR_BR3;
+            while (DWT->CYCCNT - start < BIT_CYCLES - 16U) {}
+        }
+        __set_PRIMASK(mask);
+    }
+}
+
+/* Send a black frame on boot to clear a separately powered ring. Leave
+ * PE3 low between frames for the latch, including after a quick cancel. */
+static void ring_poll(bool on)
+{
+    static bool requested;
+    static unsigned remaining = 3;
+    static uint32_t last_frame;
+    if (requested != on) {
+        requested = on;
+        remaining = 3;
+    }
+    if (!remaining || millis() - last_frame < 2U) return;
+    if (clock_sysclk_hz() != 168000000U || !(DWT->CTRL & DWT_CTRL_CYCCNTENA_Msk) ||
+        !(CoreDebug->DEMCR & CoreDebug_DEMCR_TRCENA_Msk)) return;
+    ring_frame(on);
+    last_frame = millis();
+    --remaining;
 }
 
 static void led_poll(bool ready, bool fault)
@@ -112,6 +153,7 @@ int main(void)
     log_printf("[启动] 上电满 1 秒后初始化，等待 PE2 按键\r\n");
     while (millis() < 1000U) {
         log_poll();
+        ring_poll(false);
         led_poll(false, false);
     }
 
@@ -219,7 +261,7 @@ int main(void)
             }
         }
         const bool active = route11_active();
-        GPIOE->BSRR = active ? GPIO_BSRR_BS3 : GPIO_BSRR_BR3;
+        ring_poll(active);
         const bool fault = route11_faulted() || (!active && now > 4000U &&
                            (!imu_ok() || !stepper_ready()));
         led_poll(!active && route11_button_ready(stationary), fault);
