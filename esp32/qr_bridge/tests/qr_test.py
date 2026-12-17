@@ -25,9 +25,17 @@ def frame(text, rotate, mirror=False):
 
 with tempfile.TemporaryDirectory() as folder:
     exe = Path(folder) / 'qr_test.exe'
-    subprocess.run(['gcc', '-std=c11', '-O2', '-I', lib, '-I', src, root / 'tests/qr_test.c',
+    subprocess.run(['gcc', '-std=c11', '-O2', '-UNDEBUG', '-I', lib, '-I', src,
+                    '-I', root / 'main', root / 'tests/qr_test.c', root / 'main/qr_decode.c',
                     src / 'task_code.c', *sorted(lib.glob('*.c')), '-lm', '-o', exe], check=True)
     example = '132+231+213+132'
     frames = b''.join(frame(example, i) for i in range(4))
     frames += frame(example, 0, True) + frame('132+111+213+132', 0)
+    # A dark-to-light gradient overwhelms a single global threshold.
+    gray = np.frombuffer(frame(example, 0), np.uint8).reshape(240, 320)
+    ramp = np.linspace(0, 185, 320, dtype=np.uint8)
+    frames += (gray // 4 + ramp).tobytes()
+    frames += bytes(320 * 240)
+    other = np.frombuffer(frame('123+123+123+321', 0), np.uint8).reshape(240, 320)
+    frames += np.minimum(np.roll(gray, -75, axis=1), np.roll(other, 75, axis=1)).tobytes()
     subprocess.run([exe], input=frames, check=True)
