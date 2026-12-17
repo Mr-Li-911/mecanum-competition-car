@@ -699,7 +699,6 @@ static const command_t *find_command(const char *name)
 
 static void stop_all(void)
 {
-    route11_boot_cancel();
     route11_abort("STOP", millis());
     teach_stop("STOP");
     stepper_stop();

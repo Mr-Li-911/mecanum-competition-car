@@ -19,6 +19,7 @@ static phase_t phase;
 static const char *fault;
 static uint8_t tx[16], rx[64], tx_len, rx_len, expected;
 static bool waiting, running, reset_requested, energized;
+static bool startup_check;
 static uint32_t sent, delay_start, delay_ms_next, started, last_progress, timeout_ms;
 static int32_t pulses;
 static int64_t position, target, best_error;
@@ -356,8 +357,15 @@ static void reply(const uint8_t *p)
     case ST_CHECK_OFF:
         flags = p[2];
         if (flags == 0xE2 || flags == 0xEE) { failed_reply(); return; }
+        /* A separately powered drive can answer late. Only recover the initial
+         * missing confirmation, never a fault from an actual move. */
+        if (startup_check && fault && !strcmp(fault, "OFF_UNCONFIRMED")) {
+            if (flags & 0xbcU) fault = "DRIVER_FAULT_OR_LIMIT";
+            else if (!(flags & 1U)) fault = NULL;
+        }
         if ((flags & 0xbcU) && !fault) fault = "DRIVER_FAULT_OR_LIMIT";
         if (flags & 1U) { failed_reply(); return; }
+        startup_check = false;
         energized = false;
         if (reset_requested && !(flags & 0xbcU)) fault = NULL;
         reset_requested = false;
@@ -470,8 +478,14 @@ void stepper_poll(void)
 void stepper_init(void)
 {
     uart_init(ZDT_UART, BOARD_UART_BAUD);
+    startup_check = true;
     schedule(ST_STOP, 0);  /* Also covers an MCU-only reset while the drive is powered. */
     stepper_poll();
+}
+
+bool stepper_ready(void)
+{
+    return phase == ST_IDLE && !energized && !fault;
 }
 
 bool stepper_busy(void)

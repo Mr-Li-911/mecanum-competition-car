@@ -52,7 +52,7 @@ unsigned k230_zone(void)
 }
 
 uint32_t k230_zone_sequence(void) { return zone_sequence; }
-bool k230_ready(void) { return ready && state != K_FAULT; }
+bool k230_ready(void) { return ready && state == K_IDLE; }
 bool k230_zone_begin(void)
 {
     if (!ready || zone_watch || (state != K_IDLE && state != K_FAULT)) return false;
@@ -253,7 +253,14 @@ static bool process_line(void)
         zone_time = 0;
         invalidate(K_IDLE,"READY");
     }
-    else if (!strcmp(line,"OK STOP") && state==K_WAIT_STOP) invalidate(K_IDLE,"STOPPED");
+    else if (!strcmp(line,"OK STOP")) {
+        /* READY may arrive just before the reply to a startup STOP.
+         * A late acknowledgement must not invalidate a tagged ZONE request. */
+        if (state==K_WAIT_STOP) {
+            ready=true;
+            invalidate(K_IDLE,"STOPPED");
+        }
+    }
     else if (state==K_WAIT_TRA && !strncmp(line,"OK TRA",6) &&
              line[6]=='0'+(int)color && !line[7]) invalidate(K_TRACK,"TRACK");
     else if (!strcmp(line,"SWITCH")) has_sample=false;

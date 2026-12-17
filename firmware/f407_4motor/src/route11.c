@@ -36,10 +36,12 @@ static const leg_t legs[] = {
     {LEFT,        RIGHT,       1040, 1040}
 };
 enum { COUNT = sizeof legs / sizeof legs[0], DWELL_MS = 2000, ZONE_TIMEOUT_MS = 10000,
+       CAMERA_READY_MS = 15000, BUTTON_DEBOUNCE_MS = 30, BUTTON_DELAY_MS = 1000,
        LIFT_TIMEOUT_MS = 330000 }; /* 1 mm/s plus segment stop and verification time */
 enum { CENTER_TOL_10 = 50, CENTER_MAX_10 = 800, CENTER_STEP_MM = 40,
        CENTER_TIMEOUT_MS = 30000, CENTER_MAX_MOVES = 10 };
-typedef enum { IDLE, ARMED, RUN, WAIT, DONE, FAULT, ALIGN, TRIM, LIFT, NUDGE, SCAN } route_phase_t;
+typedef enum { IDLE, ARMED, RUN, WAIT, DONE, FAULT, ALIGN, TRIM, LIFT, NUDGE, SCAN,
+               CAMERA_SYNC, BUTTON_WAIT } route_phase_t;
 static route_phase_t phase;
 static unsigned leg;
 static uint32_t started, settled;
@@ -48,7 +50,8 @@ static int32_t initial_yaw;
 static int32_t planned_heading_deg;
 static const char *reason = "IDLE";
 static unsigned start_zone;
-static bool boot_start_pending;
+static bool button_down = true;
+static bool raw_down = true;
 static uint32_t center_started;
 static unsigned center_hits, center_misses, center_moves;
 static unsigned center_color;
@@ -71,8 +74,11 @@ static unsigned reported_leg(void)
 bool route11_active(void)
 {
     return phase == LIFT || phase == ARMED || phase == RUN || phase == WAIT ||
-           phase == ALIGN || phase == TRIM || phase == NUDGE || phase == SCAN;
+           phase == ALIGN || phase == TRIM || phase == NUDGE || phase == SCAN ||
+           phase == CAMERA_SYNC || phase == BUTTON_WAIT;
 }
+
+bool route11_faulted(void) { return phase == FAULT; }
 
 static int32_t current_amount(void)
 {
@@ -105,7 +111,7 @@ static const char *action_name(route_action_t action)
 void route11_report(uint32_t now)
 {
     static const char *const names[] = {"IDLE","ARMED","RUN","WAIT","DONE","FAULT",
-                                        "ALIGN","TRIM","ARMED","NUDGE","SCAN"};
+                                        "ALIGN","TRIM","ARMED","NUDGE","SCAN","ARMED","ARMED"};
     uint32_t dt = now - settled;
     uint32_t left = (phase == WAIT || phase == SCAN) && dt < DWELL_MS ? DWELL_MS - dt : 0U;
     const bool valid = phase != LIFT && start_zone != 0 && leg < COUNT;
@@ -149,17 +155,22 @@ void route11_report(uint32_t now)
                (unsigned long)now, start_zone, reason);
 }
 
-void route11_abort(const char *why, uint32_t now)
+static void stop_route(route_phase_t final_phase, const char *why, uint32_t now)
 {
     if (!route11_active()) return;
     if (phase == LIFT && stepper_busy()) stepper_stop();
     if (phase == SCAN) competition_cancel();
     if (phase == ALIGN && k230_state() == K_WAIT_YOLO) k230_request("STOP");
     k230_zone_end();
-    phase = FAULT;
+    phase = final_phase;
     reason = why;
     motion_stop();
     route11_report(now);
+}
+
+void route11_abort(const char *why, uint32_t now)
+{
+    stop_route(FAULT, why, now);
 }
 
 static void launch(uint32_t now)
@@ -187,8 +198,7 @@ static void launch(uint32_t now)
 
 static bool prepare_route(uint32_t now, bool stationary, unsigned zone)
 {
-    if (route11_active() || motion_busy() || !stationary || !imu_ok() ||
-        !speed_ctrl_is_enabled() || imu_data()->quiet_ms < 260U ||
+    if (!route11_button_ready(stationary) || imu_data()->quiet_ms < 260U ||
         abs(imu_rate_d10()) > 10) return false;
     if (!stepper_prepare_camera()) return false;
     leg = 0;
@@ -202,33 +212,51 @@ static bool prepare_route(uint32_t now, bool stationary, unsigned zone)
 
 bool route11_start(uint32_t now, bool stationary)
 {
-    boot_start_pending = false;
-    return prepare_route(now, stationary, 2);
+    return !route11_active() && prepare_route(now, stationary, 2);
 }
 
 bool route11_auto(uint32_t now, bool stationary)
 {
-    boot_start_pending = false;
-    return prepare_route(now, stationary, 0);
+    return !route11_active() && prepare_route(now, stationary, 0);
 }
 
-void route11_boot_arm(void)
+bool route11_button_ready(bool stationary)
 {
-    boot_start_pending = true;
+    return stationary && !motion_busy() && imu_ok() && speed_ctrl_is_enabled() &&
+           stepper_ready();
 }
 
-void route11_boot_cancel(void)
+/* Require a stable release even when PE2 is held during reset. Only a new
+ * press can start a route. An edge seen while running can only stop it. */
+void route11_button_poll(uint32_t now, bool pressed, bool stationary)
 {
-    boot_start_pending = false;
-}
+    static bool start_allowed;
+    static uint32_t changed;
+    if (pressed != raw_down) {
+        raw_down = pressed;
+        changed = now;
+        start_allowed = pressed && !route11_active() && route11_button_ready(stationary);
+    }
+    if (pressed == button_down || now - changed < BUTTON_DEBOUNCE_MS) return;
+    button_down = pressed;
+    if (!pressed) {
+        if (phase == BUTTON_WAIT) armed_at = now;
+        return;
+    }
+    if (route11_active()) {
+        stop_route(IDLE, "BUTTON_STOP", now);
+        return;
+    }
+    if (!start_allowed || !route11_button_ready(stationary)) {
+        log_printf("[R11] BUTTON_NOT_READY\r\n");
+        return;
+    }
 
-bool route11_boot_poll(uint32_t now, bool stationary)
-{
-    if (!boot_start_pending || route11_active()) return false;
-    if (!prepare_route(now, stationary, 0)) return false;
-    boot_start_pending = false;
-    log_printf("[R11] 上电自动启动已交给路线控制\r\n");
-    return true;
+    leg = 0;
+    start_zone = 0;
+    phase = BUTTON_WAIT;
+    reason = "BUTTON_WAIT";
+    route11_report(now);
 }
 
 static void poll_lift(uint32_t now, bool stationary)
@@ -248,7 +276,27 @@ static void poll_lift(uint32_t now, bool stationary)
         launch(now);
         return;
     }
-    if (!k230_ready()) return;
+    phase = CAMERA_SYNC;
+    armed_at = now;
+    reason = "WAIT_K230";
+}
+
+static void poll_camera_sync(uint32_t now, bool stationary)
+{
+    if (!stationary || abs(imu_rate_d10()) > 10) {
+        route11_abort("MOVED_IN_WAIT", now);
+        return;
+    }
+    if (now - armed_at >= CAMERA_READY_MS) {
+        route11_abort("K230_TIMEOUT", now);
+        return;
+    }
+    if (!k230_ready()) {
+        /* After an MCU-only reset the camera has already sent READY.
+         * Resync using its existing STOP acknowledgement and 2 s timeout. */
+        if (k230_state() != K_WAIT_STOP) k230_request("STOP");
+        return;
+    }
     if (!k230_zone_begin()) {
         route11_abort("ZONE_BUSY", now);
         return;
@@ -422,8 +470,20 @@ void route11_poll(uint32_t now, bool stationary)
         route11_abort("HEADING_OR_PI", now);
         return;
     }
+    if (phase == BUTTON_WAIT) {
+        if (!stationary) {
+            route11_abort("MOVED_IN_WAIT", now);
+        } else if (!button_down && !raw_down && now - armed_at >= BUTTON_DELAY_MS) {
+            if (!prepare_route(now, stationary, 0)) route11_abort("START_NOT_READY", now);
+        }
+        return;
+    }
     if (phase == LIFT) {
         poll_lift(now, stationary);
+        if (phase != CAMERA_SYNC) return;
+    }
+    if (phase == CAMERA_SYNC) {
+        poll_camera_sync(now, stationary);
         return;
     }
     if (phase == NUDGE) {
