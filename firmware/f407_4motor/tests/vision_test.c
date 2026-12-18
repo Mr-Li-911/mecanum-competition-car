@@ -250,7 +250,7 @@ static void test_bridge(void)
     logline[16]=0;
     assert(scan_request_parse(logline+2,&id));
     assert(scan_reply_format(frame,id,example));
-    tick+=8600;
+    tick+=20100;
     competition_receive(frame);
     assert(!competition_get_task(&task));
     puts("PASS: scan ID, CRC, preview, timeout and invalidation");

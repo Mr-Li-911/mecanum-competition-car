@@ -37,6 +37,7 @@ static const leg_t legs[] = {
 };
 enum { COUNT = sizeof legs / sizeof legs[0], DWELL_MS = 2000, ZONE_TIMEOUT_MS = 10000,
        CAMERA_READY_MS = 15000, BUTTON_DEBOUNCE_MS = 30, BUTTON_DELAY_MS = 1000,
+       START_RETRY_MS = 5000,
        LIFT_TIMEOUT_MS = 330000 }; /* 1 mm/s plus segment stop and verification time */
 enum { CENTER_TOL_10 = 50, CENTER_MAX_10 = 800, CENTER_STEP_MM = 40,
        CENTER_TIMEOUT_MS = 30000, CENTER_MAX_MOVES = 10 };
@@ -59,6 +60,27 @@ static unsigned center_hits, center_misses, center_moves;
 static unsigned center_color;
 static int32_t trim_mm;
 static route_action_t trim_action;
+static const char *reported_start_blocker;
+
+static const char *start_blocker(bool stationary)
+{
+    if (!stationary) return "NOT_STATIONARY";
+    if (motion_busy()) return "MOTION_BUSY";
+    if (!imu_ok()) return "IMU";
+    if (!speed_ctrl_is_enabled()) return "PI_DISABLED";
+    if (!stepper_ready()) return "STEPPER";
+    if (imu_data()->quiet_ms < 260U) return "IMU_QUIET";
+    if (abs(imu_rate_d10()) > 10) return "IMU_RATE";
+    return NULL;
+}
+
+static void report_start_blocker(const char *blocker)
+{
+    if (blocker && blocker != reported_start_blocker) {
+        log_printf("[R11] WAIT_START source=%s\r\n", blocker);
+    }
+    reported_start_blocker = blocker;
+}
 
 static unsigned route_length(void)
 {
@@ -82,6 +104,11 @@ bool route11_active(void)
 }
 
 bool route11_faulted(void) { return phase == FAULT; }
+
+bool route11_camera_light(void)
+{
+    return phase == ALIGN || phase == TRIM;
+}
 
 static int32_t current_amount(void)
 {
@@ -208,8 +235,7 @@ static void launch(uint32_t now)
 
 static bool prepare_route(uint32_t now, bool stationary, unsigned zone)
 {
-    if (!route11_button_ready(stationary) || imu_data()->quiet_ms < 260U ||
-        abs(imu_rate_d10()) > 10) return false;
+    if (start_blocker(stationary)) return false;
     if (!stepper_prepare_camera()) return false;
     leg = 0;
     start_zone = zone;
@@ -232,40 +258,44 @@ bool route11_auto(uint32_t now, bool stationary)
 
 bool route11_button_ready(bool stationary)
 {
-    return stationary && !motion_busy() && imu_ok() && speed_ctrl_is_enabled() &&
-           stepper_ready();
+    return start_blocker(stationary) == NULL;
 }
 
 /* Require a stable release even when PE2 is held during reset. Only a new
  * press can start a route. An edge seen while running can only stop it. */
 void route11_button_poll(uint32_t now, bool pressed, bool stationary)
 {
-    static bool start_allowed;
     static uint32_t changed;
     if (pressed != raw_down) {
         raw_down = pressed;
         changed = now;
-        start_allowed = pressed && !route11_active() && route11_button_ready(stationary);
     }
     if (pressed == button_down || now - changed < BUTTON_DEBOUNCE_MS) return;
     button_down = pressed;
     if (!pressed) {
-        if (phase == BUTTON_WAIT) armed_at = now;
+        /* Start the retry window after release, not while the user is still
+         * holding the button. */
+        if (phase == BUTTON_WAIT) {
+            armed_at = now;
+            reason = "BUTTON_WAIT";
+            route11_report(now);
+        }
         return;
     }
     if (route11_active()) {
         stop_route(IDLE, "BUTTON_STOP", now);
         return;
     }
-    if (!start_allowed || !route11_button_ready(stationary)) {
-        log_printf("[R11] BUTTON_NOT_READY\r\n");
-        return;
-    }
 
+    /* A fresh press always arms the start gate. Live readiness is retried in
+     * BUTTON_WAIT so a transient IMU or X42S startup delay cannot reject it. */
     leg = 0;
     start_zone = 0;
     phase = BUTTON_WAIT;
     reason = "BUTTON_WAIT";
+    armed_at = now;
+    reported_start_blocker = NULL;
+    report_start_blocker(start_blocker(stationary));
     route11_report(now);
 }
 
@@ -513,15 +543,30 @@ static void poll_center(uint32_t now, bool stationary)
 void route11_poll(uint32_t now, bool stationary)
 {
     if (!route11_active()) return;
-    if (!imu_ok() || !speed_ctrl_is_enabled()) {
+    if (phase != BUTTON_WAIT && (!imu_ok() || !speed_ctrl_is_enabled())) {
         route11_abort("HEADING_OR_PI", now);
         return;
     }
     if (phase == BUTTON_WAIT) {
-        if (!stationary) {
-            route11_abort("MOVED_IN_WAIT", now);
-        } else if (!button_down && !raw_down && now - armed_at >= BUTTON_DELAY_MS) {
-            if (!prepare_route(now, stationary, 0)) route11_abort("START_NOT_READY", now);
+        /* Wait for a real release before starting either the 1 s settle delay
+         * or the 5 s readiness window. No motion is commanded in this phase. */
+        if (raw_down) return;
+        if (now - armed_at >= START_RETRY_MS) {
+            const char *blocker = start_blocker(stationary);
+            log_printf("[R11] START_TIMEOUT source=%s\r\n",
+                       blocker ? blocker : "STEPPER_PREPARE");
+            route11_abort("START_NOT_READY", now);
+            return;
+        }
+        const char *blocker = start_blocker(stationary);
+        report_start_blocker(blocker);
+        if (blocker) return;
+        if (!button_down && now - armed_at >= BUTTON_DELAY_MS) {
+            /* IMU settling and X42S startup checks are transient. Keep retrying
+             * without commanding motion until all live conditions are ready. */
+            if (!prepare_route(now, stationary, 0)) {
+                report_start_blocker("STEPPER_PREPARE");
+            }
         }
         return;
     }

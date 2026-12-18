@@ -237,7 +237,9 @@ int main(void)
             motion_update(elapsed);
             nav_update(elapsed);
             speed_ctrl_update(elapsed);
-            if (route11_active()) route11_poll(millis(), all_stopped());
+            const bool stationary_after_update =
+                !nav_busy() && !teach_active() && all_stopped();
+            if (route11_active()) route11_poll(millis(), stationary_after_update);
 
             /* 姿态跟踪失效后，只允许在无动作、四轮静止时从 Flash 重新找平。 */
             if (!imu_ok() && !motion_busy() && !nav_busy() && !teach_active() &&
@@ -261,7 +263,7 @@ int main(void)
             }
         }
         const bool active = route11_active();
-        ring_poll(active);
+        ring_poll(route11_camera_light());
         const bool fault = route11_faulted() || (!active && now > 4000U &&
                            (!imu_ok() || !stepper_ready()));
         led_poll(!active && route11_button_ready(stationary), fault);
