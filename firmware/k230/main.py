@@ -101,8 +101,9 @@ YOLO_CX = 157
 YOLO_CY = 177
 YOLO_PX2MM_X = 50.0 / 60
 YOLO_PX2MM_Y = 50.0 / 108
-MEASURE_FRAMES = 3
 CENTER_JITTER_PX = 5
+CENTER_STABLE_MS = 1000
+CENTER_SEARCH_TIMEOUT_MS = 5000
 
 # ============================================================
 # 启停判断参数
@@ -492,32 +493,42 @@ def measure_target():
     # 切换分辨率后等待曝光稳定，后续复测时清掉停稳前的缓冲帧。
     for _ in range(14 if switching else 4):
         sensor.snapshot()
-    observations = []
-    for _ in range(MEASURE_FRAMES):
+
+    anchor = None
+    stable_since = None
+    deadline = time.time() + CENTER_SEARCH_TIMEOUT_MS / 1000.0
+    while time.time() < deadline:
         img = masked_snapshot()
         blob, color = target_blobs(img, True)
         complete = blob is not None
         if not complete:
             blob, color = target_blobs(img, False)
         if blob is None:
-            return None
-        observations.append((color, complete, blob.cx(), blob.cy(), blob.w(), blob.h()))
-    colors = [item[0] for item in observations]
-    modes = [item[1] for item in observations]
-    xs = [item[2] for item in observations]
-    ys = [item[3] for item in observations]
-    if (len(set(colors)) != 1 or len(set(modes)) != 1 or
-            max(xs) - min(xs) > CENTER_JITTER_PX or max(ys) - min(ys) > CENTER_JITTER_PX):
-        return None
-    mid = MEASURE_FRAMES // 2
-    cx, cy = sorted(xs)[mid], sorted(ys)[mid]
-    color, complete, _, _, w, h = observations[mid]
-    x, y = blob.x(), blob.y()
-    img.draw_rectangle(x, y, w, h, color=(0, 255, 0), thickness=2)
-    img.draw_cross(cx, cy, color=(0, 255, 0), thickness=2)
-    img.draw_cross(YOLO_CX, YOLO_CY, color=(255, 255, 0), thickness=1)
-    Display.show_image(img)
-    return color, complete, cx, cy, w, h
+            anchor = None
+            stable_since = None
+            Display.show_image(img)
+            continue
+
+        cx, cy = blob.cx(), blob.cy()
+        x, y, w, h = blob.rect()
+        current = (color, complete)
+        stable = (anchor is not None and current == anchor[:2] and
+                  abs(cx - anchor[2]) <= CENTER_JITTER_PX and
+                  abs(cy - anchor[3]) <= CENTER_JITTER_PX)
+        if not stable:
+            anchor = (color, complete, cx, cy, x, y, w, h)
+            stable_since = time.time()
+        elif time.time() - stable_since >= CENTER_STABLE_MS / 1000.0:
+            img.draw_rectangle(x, y, w, h, color=(0, 255, 0), thickness=2)
+            img.draw_cross(anchor[2], anchor[3], color=(0, 255, 0), thickness=2)
+            img.draw_cross(YOLO_CX, YOLO_CY, color=(255, 255, 0), thickness=1)
+            Display.show_image(img)
+            return anchor[0], anchor[1], anchor[2], anchor[3], anchor[6], anchor[7]
+
+        img.draw_rectangle(x, y, w, h, color=(255, 255, 0), thickness=2)
+        img.draw_cross(YOLO_CX, YOLO_CY, color=(255, 255, 0), thickness=1)
+        Display.show_image(img)
+    return None
 
 
 def run_yolo():

@@ -39,8 +39,7 @@ enum { COUNT = sizeof legs / sizeof legs[0], DWELL_MS = 2000, ZONE_TIMEOUT_MS = 
        CAMERA_READY_MS = 15000, BUTTON_DEBOUNCE_MS = 30, BUTTON_DELAY_MS = 1000,
        START_RETRY_MS = 5000,
        LIFT_TIMEOUT_MS = 330000 }; /* 1 mm/s plus segment stop and verification time */
-enum { CENTER_TOL_10 = 50, CENTER_MAX_10 = 800, CENTER_STEP_MM = 40,
-       CENTER_TIMEOUT_MS = 30000, CENTER_MAX_MOVES = 10 };
+enum { CENTER_TOL_MM = 5, CENTER_MAX_MM = 200, CENTER_TIMEOUT_MS = 60000 };
 /* Route 1 steps aside so the camera can frame the QR code off the line. */
 enum { SCAN_SHIFT_MM = 100, SCAN_SHIFT_TOL_MM = 15, SCAN_SHIFT_TIMEOUT_MS = 15000 };
 typedef enum { IDLE, ARMED, RUN, WAIT, DONE, FAULT, ALIGN, TRIM, LIFT, NUDGE, SCAN,
@@ -56,9 +55,11 @@ static unsigned start_zone;
 static bool button_down = true;
 static bool raw_down = true;
 static uint32_t center_started;
-static unsigned center_hits, center_misses, center_moves;
 static unsigned center_color;
 static int32_t trim_mm;
+static int32_t center_second_mm;
+static bool center_second_forward;
+static bool center_second_pending;
 static route_action_t trim_action;
 static const char *reported_start_blocker;
 
@@ -397,7 +398,10 @@ static void poll_center_nudge(uint32_t now, bool stationary)
     }
     if (now - settled < DWELL_MS) return;
     center_started = now;
-    center_hits = center_misses = center_moves = center_color = 0;
+    center_color = 0;
+    center_second_mm = 0;
+    center_second_forward = false;
+    center_second_pending = false;
     request_center(now);
 }
 
@@ -438,6 +442,32 @@ static void poll_scan_shift(uint32_t now, bool stationary)
     route11_report(now);
 }
 
+static int32_t center_mm(int32_t tenths_mm)
+{
+    return tenths_mm >= 0 ? (tenths_mm + 5) / 10 : (tenths_mm - 5) / 10;
+}
+
+static void finish_center(uint32_t now)
+{
+    phase = WAIT;
+    settled = now;
+    reason = "CENTERED";
+    route11_report(now);
+}
+
+static void begin_center_move(int32_t distance, bool forward_move,
+                              uint32_t now, const char *why)
+{
+    trim_mm = abs(distance);
+    trim_action = forward_move ?
+        (distance > 0 ? FORWARD : BACK) : (distance > 0 ? LEFT : RIGHT);
+    motion_center_move(forward_move ? distance : 0,
+                       forward_move ? 0 : distance, planned_heading_deg);
+    phase = TRIM;
+    reason = why;
+    route11_report(now);
+}
+
 static void poll_center(uint32_t now, bool stationary)
 {
     if (now - center_started >= CENTER_TIMEOUT_MS) {
@@ -456,7 +486,13 @@ static void poll_center(uint32_t now, bool stationary)
         if (!recorded || abs(distance - trim_mm) > 15) {
             route11_abort(g_motion_move_stalled ? "STALL" : "CENTER_MOVE", now);
         } else if (stationary && abs(imu_rate_d10()) <= 10) {
-            request_center(now);
+            if (center_second_pending) {
+                center_second_pending = false;
+                begin_center_move(center_second_mm, center_second_forward,
+                                  now, "CENTER_MOVE_2");
+            } else {
+                finish_center(now);
+            }
         }
         return;
     }
@@ -466,9 +502,7 @@ static void poll_center(uint32_t now, bool stationary)
     }
     if (k230_state() == K_WAIT_YOLO) return;
     if (k230_yolo_missed()) {
-        center_hits = 0;
-        if (++center_misses >= 3) route11_abort("CENTER_LOST", now);
-        else request_center(now);
+        route11_abort("CENTER_LOST", now);
         return;
     }
     k230_sample_t sample;
@@ -476,7 +510,6 @@ static void poll_center(uint32_t now, bool stationary)
         route11_abort("CENTER_RX", now);
         return;
     }
-    center_misses = 0;
     if (sample.color < 1U || sample.color > 3U) {
         route11_abort("CENTER_COLOR", now);
         return;
@@ -486,58 +519,30 @@ static void poll_center(uint32_t now, bool stationary)
         route11_abort("CENTER_COLOR_CHANGED", now);
         return;
     }
-    /* The K230 is mounted 90 degrees from the chassis frame. Bench motion
-       shows that moving forward changes camera dx and moving left changes
-       camera dy. A partial-color centroid is only a directional cue. */
-    const int32_t forward = -sample.dx10;
-    const int32_t left = sample.dy10;
-    const bool lateral = abs(left) > abs(forward);
-    const int32_t offset = lateral ? left : forward;
-    log_printf("[R11] %s color=%u dx10=%ld dy10=%ld\r\n",
-               sample.coarse ? "APPROACH" : "CENTER", (unsigned)sample.color,
-               (long)sample.dx10, (long)sample.dy10);
-    if (sample.coarse) {
-        center_hits = 0;
-        if (center_moves >= CENTER_MAX_MOVES || abs(offset) > CENTER_MAX_10) {
-            route11_abort("APPROACH_RANGE", now);
-            return;
-        }
-        ++center_moves;
-        trim_mm = 10;
-        const int32_t delta = offset > 0 ? trim_mm : -trim_mm;
-        trim_action = lateral ? (delta > 0 ? LEFT : RIGHT) : (delta > 0 ? FORWARD : BACK);
-        motion_center_move(lateral ? 0 : delta, lateral ? delta : 0, planned_heading_deg);
-        phase = TRIM;
-        reason = "APPROACH_COLOR";
-        route11_report(now);
-        return;
-    }
-    if (abs(offset) <= CENTER_TOL_10) {
-        if (++center_hits < 2) {
-            request_center(now);
-            return;
-        }
-        phase = WAIT;
-        settled = now;
-        reason = "CENTERED";
-        route11_report(now);
-        return;
-    }
-    center_hits = 0;
-    /* Reject offsets outside the verified local correction range. */
-    if (abs(offset) > CENTER_MAX_10 || center_moves >= CENTER_MAX_MOVES) {
+    /* The K230 latches only after the material is stationary for one second.
+       Convert this one observation into a fixed chassis-frame target and never
+       re-read the material while moving. */
+    const int32_t forward = center_mm(-sample.dx10);
+    const int32_t left = center_mm(sample.dy10);
+    log_printf("[R11] CENTER LATCH color=%u dx10=%ld dy10=%ld forward=%ld left=%ld\r\n",
+               (unsigned)sample.color, (long)sample.dx10, (long)sample.dy10,
+               (long)forward, (long)left);
+    if (abs(forward) > CENTER_MAX_MM || abs(left) > CENTER_MAX_MM) {
         route11_abort("CENTER_RANGE", now);
         return;
     }
-    ++center_moves;
-    trim_mm = (abs(offset) + 5) / 10;
-    if (trim_mm > CENTER_STEP_MM) trim_mm = CENTER_STEP_MM;
-    const int32_t delta = offset > 0 ? trim_mm : -trim_mm;
-    trim_action = lateral ? (delta > 0 ? LEFT : RIGHT) : (delta > 0 ? FORWARD : BACK);
-    motion_center_move(lateral ? 0 : delta, lateral ? delta : 0, planned_heading_deg);
-    phase = TRIM;
-    reason = "CENTER_MOVE";
-    route11_report(now);
+    if (abs(forward) <= CENTER_TOL_MM && abs(left) <= CENTER_TOL_MM) {
+        finish_center(now);
+        return;
+    }
+
+    const bool first_forward = abs(forward) >= abs(left);
+    const int32_t first = first_forward ? forward : left;
+    const int32_t second = first_forward ? left : forward;
+    center_second_mm = second;
+    center_second_forward = !first_forward;
+    center_second_pending = abs(second) > CENTER_TOL_MM;
+    begin_center_move(first, first_forward, now, "CENTER_MOVE_1");
 }
 
 /* Called from the main loop, including while Bluetooth is silent. */

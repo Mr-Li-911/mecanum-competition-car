@@ -649,40 +649,29 @@ static void test_route_correction(void)
     motion_stop();
 }
 
-static void check_trim(const char *reply, int forward_mm, int left_mm)
-{
-    assert(k230_state() == K_WAIT_YOLO && !motion_busy());
-    camera_reply(reply);
-    route11_poll(now,true);
-    assert(motion_busy());
-    route_tick(0,0,0);
-    assert(vx * forward_mm + vy * left_mm > 0);
-    assert(abs(vx) <= 30 && abs(vy) <= 30);
-    route_tick(forward_mm*5,left_mm*5/2,0);
-    for (int i=0; i<15 && motion_busy(); ++i) route_tick(0,0,0);
-    assert(!motion_busy() && !vx && !vy && !wz && k230_state() == K_WAIT_YOLO);
-}
-
 static void check_center(void)
 {
     assert(yolo_requests == 1 && k230_state() == K_WAIT_YOLO);
-    camera_reply("CENTER 1 2.0 -5.0\nINFO color=1 complete=1\n");
+    camera_reply("COARSE 1 -20.0 15.0\nINFO color=1 complete=0\n");
     route11_poll(now,true);
-    assert(yolo_requests == 2 && !motion_busy());
-    camera_reply("NO_TARGET\n");
-    route11_poll(now,true);
-    assert(yolo_requests == 3 && !motion_busy());
-    check_trim("COARSE 1 62.0 -15.0\n",-10,0);
-    check_trim("CENTER 1 62.0 -15.0\n",-40,0);
-    check_trim("CENTER 1 6.0 -16.0\n",0,-16);
-    check_trim("CENTER 1 -10.0 -1.0\n",10,0);
-    check_trim("CENTER 1 2.0 8.0\n",0,8);
-    camera_reply("CENTER 1 5.0 -5.0\n");
-    route11_poll(now,true);
-    assert(k230_state() == K_WAIT_YOLO && !motion_busy());
-    camera_reply("CENTER 1 1.0 -0.5\n");
-    route11_poll(now,true);
-    assert(strstr(report,"CENTERED") && !motion_busy() && yolo_requests == 9);
+    assert(motion_busy() && yolo_requests == 1);
+    route_tick(0,0,0);
+    assert(vx > 0 && !vy);
+
+    route_tick(100,0,0);  /* first locked axis: 20 mm forward */
+    for (int i=0; i<15 && !strstr(report,"CENTER_MOVE_2"); ++i) {
+        route_tick(0,0,0);
+    }
+    assert(strstr(report,"CENTER_MOVE_2") && motion_busy());
+    route_tick(0,0,0);
+    assert(vy > 0 && !vx);
+
+    route_tick(0,38,0);   /* second locked axis: 15 mm left */
+    for (int i=0; i<40 && !strstr(report,"CENTERED"); ++i) {
+        route_tick(0,0,0);
+    }
+    assert(strstr(report,"CENTERED") && !motion_busy());
+    assert(yolo_requests == 1);
 }
 
 typedef enum { RUN_ALL, AT_QR, AT_CIRCLE } route_stop_t;
@@ -1106,9 +1095,9 @@ static void test_route11(void)
     route11_poll(now,true);
     assert(!route11_active() && !motion_busy() && strstr(report,"CENTER_RX"));
     run_zone_route(1, AT_CIRCLE);
-    route11_poll(now+30000,true);
+    route11_poll(now+60000,true);
     assert(!route11_active() && !motion_busy() && strstr(report,"CENTER_TIMEOUT"));
-    puts("PASS: center corrections, confirmation, lost circle, STOP, stale reply and timeout");
+    puts("PASS: stable target latch, two-axis move, lost target, STOP, stale reply and timeout");
 
     reset();
     assert(route11_auto(now,true));
