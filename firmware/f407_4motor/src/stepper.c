@@ -220,7 +220,7 @@ static bool prepare_segment(void)
         /* Positive pulses lower the slide. The whole remaining travel goes out
          * as one command; only the physical stroke bound above limits it. */
         pulses = (int32_t)((delta * PULSES_MM + (delta > 0 ? 32768 : -32768)) / COUNTS_MM);
-        speed = 60;
+        speed = STEPPER_DEFAULT_RPM;
         timeout_ms = 2000U + (uint32_t)((uint64_t)labs(pulses)*90000U/(PULSES_MM*speed));
         log_printf("[STEP] camera trim pulses=%ld\r\n", (long)pulses);
     }
