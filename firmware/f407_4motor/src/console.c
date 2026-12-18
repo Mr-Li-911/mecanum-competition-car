@@ -538,7 +538,8 @@ static void stepper_command(char *args)
                    no_more_tokens(&cursor) && !stepper_busy()) {
             config_get()->step_limit_ma = (int32_t)a;
         } else if (!strcmp(op, "move") &&
-                   parse_long(next_token(&cursor), -32000, 32000, &a) &&
+                   parse_long(next_token(&cursor), -STEPPER_MAX_PULSES,
+                              STEPPER_MAX_PULSES, &a) &&
                    parse_long(next_token(&cursor), 1, 120, &b) && no_more_tokens(&cursor)) {
             if (!stepper_move((int32_t)a, (uint16_t)b)) echo("[STEP] rejected\r\n");
         } else if (!strcmp(op, "stop") && no_more_tokens(&cursor)) {

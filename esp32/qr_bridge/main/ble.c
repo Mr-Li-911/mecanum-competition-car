@@ -3,6 +3,7 @@
 #include <stdatomic.h>
 #include "driver/uart.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
 #include "nimble/nimble_port.h"
@@ -20,6 +21,13 @@ static uint8_t own_addr;
 static char rx[64];
 static unsigned used;
 static bool discard;
+static atomic_bool status_wanted;
+static SemaphoreHandle_t tx_lock;
+
+bool ble_take_status_request(void)
+{
+    return atomic_exchange(&status_wanted,false);
+}
 
 /* Forward whole debug lines atomically, so a QR reply can never land in
  * the middle of a partially received BLE command. */
@@ -36,7 +44,9 @@ static int access_rx(uint16_t conn,uint16_t handle,struct ble_gatt_access_ctxt *
         unsigned b=data[i];
         if (b=='\r' || b=='\n') {
             if (!discard && used==4 && !memcmp(rx,"cam?",4)) {
-                scanner_status();
+                /* Defer the reply to app_main: notifying from this GATT callback
+                 * stalls the NimBLE host task and drops the link. */
+                atomic_store(&status_wanted,true);
             } else if (!discard && used==4 && !memcmp(rx,"cam!",4)) {
                 scanner_snapshot_request();
             } else if (!discard && used && rx[0]!='@') {
@@ -95,8 +105,11 @@ static void advertise(void)
     f.name_len=strlen(name);
     f.name_is_complete=1;
     struct ble_gap_adv_params p={.conn_mode=BLE_GAP_CONN_MODE_UND,.disc_mode=BLE_GAP_DISC_MODE_GEN};
-    if (!ble_gap_adv_set_fields(&f))
+    if (ble_gap_adv_set_fields(&f)) return;
+    if (ble_gap_adv_start(own_addr,NULL,BLE_HS_FOREVER,&p,event_cb,NULL)==BLE_HS_EALREADY) {
+        ble_gap_adv_stop();
         ble_gap_adv_start(own_addr,NULL,BLE_HS_FOREVER,&p,event_cb,NULL);
+    }
 }
 static void sync_cb(void)
 {
@@ -109,6 +122,7 @@ static void host_task(void *arg)
 }
 void ble_start(void)
 {
+    if (!tx_lock) tx_lock=xSemaphoreCreateMutex();
     if (nvs_flash_init()!=ESP_OK || nimble_port_init()!=ESP_OK) return;
     ble_hs_cfg.sync_cb=sync_cb;
     ble_svc_gap_init();
@@ -119,27 +133,29 @@ void ble_start(void)
 }
 void ble_send(const uint8_t *data,size_t len)
 {
+    if (!tx_lock || xSemaphoreTake(tx_lock,pdMS_TO_TICKS(200))!=pdTRUE) return;
     while (len) {
         uint16_t conn=peer;
-        if (conn==BLE_HS_CONN_HANDLE_NONE) return;
+        if (conn==BLE_HS_CONN_HANDLE_NONE) break;
         uint16_t mtu=ble_att_mtu(conn);
-        if (mtu<=3) return;
+        if (mtu<=3) break;
         size_t n=len<mtu-3u?len:mtu-3u;
         /* Controller buffers are smaller than a camera frame. Retry a failed
          * notification with the same bytes after yielding, and pace successful
          * chunks so multi-kilobyte snapshots do not drop their tail. */
         int rc=BLE_HS_ENOMEM;
-        for (unsigned attempt=0; attempt<1000U; attempt++) {
+        for (unsigned attempt=0; attempt<100U; attempt++) {
             struct os_mbuf *packet=ble_hs_mbuf_from_flat(data,n);
             if (packet) rc=ble_gatts_notify_custom(conn,tx_handle,packet);
             else rc=BLE_HS_ENOMEM;
             if (rc==0) break;
-            if ((uint16_t)atomic_load(&peer)!=conn) return;
+            if ((uint16_t)atomic_load(&peer)!=conn) break;
             vTaskDelay(pdMS_TO_TICKS(2));
         }
-        if (rc!=0) return;
+        if (rc!=0) break;
         data+=n;
         len-=n;
         if (len) vTaskDelay(pdMS_TO_TICKS(6));
     }
+    xSemaphoreGive(tx_lock);
 }

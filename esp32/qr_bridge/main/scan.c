@@ -1,4 +1,5 @@
 #include "bridge.h"
+#include "logstore.h"
 #include "qr_decode.h"
 #include <stdio.h>
 #include <stdatomic.h>
@@ -23,6 +24,11 @@ typedef struct {
 #define PREVIEW_H 120U
 static uint8_t preview_pixels[PREVIEW_W*PREVIEW_H];
 
+static unsigned long stamp_ms(void)
+{
+    return (unsigned long)(xTaskGetTickCount()*portTICK_PERIOD_MS);
+}
+
 static void put_u16le(uint8_t *p,uint16_t v)
 {
     p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8);
@@ -32,16 +38,19 @@ static void put_u32le(uint8_t *p,uint32_t v)
     p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8); p[2]=(uint8_t)(v>>16); p[3]=(uint8_t)(v>>24);
 }
 
-/* 2x2 average QVGA grayscale to a 160x120 focusing preview; returns rolling checksum. */
+/* 4x4 average VGA grayscale to a 160x120 focusing preview; returns rolling checksum. */
 static uint32_t make_preview(const camera_fb_t *fb)
 {
     uint32_t sum=0;
     size_t k=0;
     for (unsigned y=0;y<PREVIEW_H;y++) {
-        const uint8_t *r0=fb->buf+(2U*y)*320U;
-        const uint8_t *r1=r0+320U;
         for (unsigned x=0;x<PREVIEW_W;x++) {
-            uint8_t v=(uint8_t)(((unsigned)r0[2U*x]+r0[2U*x+1U]+r1[2U*x]+r1[2U*x+1U]+2U)>>2);
+            unsigned block=0;
+            for (unsigned dy=0;dy<4U;dy++) {
+                const uint8_t *row=fb->buf+(4U*y+dy)*QR_WIDTH;
+                for (unsigned dx=0;dx<4U;dx++) block+=row[4U*x+dx];
+            }
+            uint8_t v=(uint8_t)((block+8U)>>4);
             preview_pixels[k++]=v;
             sum=(sum<<5)-sum+v;
         }
@@ -52,12 +61,12 @@ static uint32_t make_preview(const camera_fb_t *fb)
 /* One 160x120 preview frame for focusing over the USB-UART:
  * 24-byte little-endian header "CAM1", u16 w, u16 h, u32 seq, u32 ms,
  * u32 payload_len, u32 rolling checksum; then GRAY8 rows. Each output pixel
- * is the 2x2 average of the original QVGA grayscale frame. */
+ * is the 4x4 average of the original VGA grayscale frame. */
 static void stream_preview_once(void)
 {
     camera_fb_t *fb=esp_camera_fb_get();
-    bool valid=fb && fb->format==PIXFORMAT_GRAYSCALE && fb->width==320 &&
-               fb->height==240 && fb->len==320U*240U;
+    bool valid=fb && fb->format==PIXFORMAT_GRAYSCALE && fb->width==QR_WIDTH &&
+               fb->height==QR_HEIGHT && fb->len==QR_WIDTH*QR_HEIGHT;
     if (!valid) {
         camera_state=3;
         if (fb) esp_camera_fb_return(fb);
@@ -97,7 +106,7 @@ static bool camera_start(void)
         .pin_d0=11, .pin_d1=9, .pin_d2=8, .pin_d3=10,
         .pin_d4=12, .pin_d5=18, .pin_d6=17, .pin_d7=16,
         .pin_vsync=1, .pin_href=2, .pin_pclk=13,
-        .pixel_format=PIXFORMAT_GRAYSCALE, .frame_size=FRAMESIZE_QVGA,
+        .pixel_format=PIXFORMAT_GRAYSCALE, .frame_size=FRAMESIZE_VGA,
         .fb_count=1, .fb_location=CAMERA_FB_IN_PSRAM, .grab_mode=CAMERA_GRAB_WHEN_EMPTY
     };
     decoder=quirc_new();
@@ -108,8 +117,8 @@ static bool read_frame(char *out)
 {
     camera_fb_t *fb=esp_camera_fb_get();
     if (!fb) { camera_state=3; return false; }
-    bool valid=fb->format==PIXFORMAT_GRAYSCALE && fb->width==320 &&
-               fb->height==240 && fb->len==320*240;
+    bool valid=fb->format==PIXFORMAT_GRAYSCALE && fb->width==QR_WIDTH &&
+               fb->height==QR_HEIGHT && fb->len==QR_WIDTH*QR_HEIGHT;
     camera_state=valid?2:3;
     if (valid) frames++;
     bool found = valid && qr_decode_frame(decoder, fb->buf, out);
@@ -121,13 +130,13 @@ static void scan_task(void *unused)
 {
     if (!camera_start()) {
         camera_state=1;
-        puts("QR camera init failed");
+        logstore_printf("camera init failed");
         vTaskDelete(NULL);
         return;
     }
     camera_fb_t *probe=esp_camera_fb_get();
-    camera_state=probe && probe->format==PIXFORMAT_GRAYSCALE && probe->width==320 &&
-                 probe->height==240 && probe->len==320*240 ? 2 : 3;
+    camera_state=probe && probe->format==PIXFORMAT_GRAYSCALE && probe->width==QR_WIDTH &&
+                 probe->height==QR_HEIGHT && probe->len==QR_WIDTH*QR_HEIGHT ? 2 : 3;
     if (camera_state==2) frames++;
     if (probe) esp_camera_fb_return(probe);
     for (;;) {
@@ -138,10 +147,13 @@ static void scan_task(void *unused)
         camera_request_t request;
         if (xQueueReceive(requests,&request,pdMS_TO_TICKS(20U))!=pdTRUE) continue;
         if (request.kind==STREAM_WAKE) continue;
+        if (request.kind==SCAN_TASK) {
+            logstore_printf("[%lu] scan %08lX begin", stamp_ms(), (unsigned long)request.ticket);
+        }
         if (request.kind==SNAPSHOT) {
             camera_fb_t *fb=esp_camera_fb_get();
-            bool valid=fb && fb->format==PIXFORMAT_GRAYSCALE && fb->width==320 &&
-                       fb->height==240 && fb->len==320*240;
+            bool valid=fb && fb->format==PIXFORMAT_GRAYSCALE && fb->width==QR_WIDTH &&
+                       fb->height==QR_HEIGHT && fb->len==QR_WIDTH*QR_HEIGHT;
             if (!fb) camera_state=3;
             else if (!valid) camera_state=3;
             else camera_state=2;
@@ -177,6 +189,8 @@ static void scan_task(void *unused)
                 if (uxQueueMessagesWaiting(requests) || xTaskGetTickCount()-start >= pdMS_TO_TICKS(7000)) break;
                 line[33]='\n';
                 uart_write_bytes(UART_NUM_1,line,34);
+                line[33]=0;
+                logstore_printf("[%lu] %s", stamp_ms(), line);
                 break;
             } else memcpy(last,now,sizeof(last));
             vTaskDelay(pdMS_TO_TICKS(10));

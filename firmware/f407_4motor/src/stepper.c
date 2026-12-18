@@ -25,10 +25,15 @@ static int32_t pulses;
 static int64_t position, target, best_error;
 static int64_t start_position, settle_anchor, tolerance;
 static uint8_t settled;
+static bool in_band;
+static uint32_t band_start;
 static uint16_t speed, limit_ma, actual_ma;
 static uint8_t flags;
+/* Camera height deadband is +-0.5 mm: focus and framing do not care about a
+ * few tenths of a millimetre, and a wide band keeps the lift from chasing
+ * counts it cannot repeat. */
 enum { CAMERA_HEIGHT_100 = 27484, COUNTS_MM = 65536, PULSES_MM = 3200,
-       CAMERA_TOLERANCE = 3277, CAMERA_MAX_MA = 1000 }; /* 0.05 mm */
+       CAMERA_TOLERANCE = COUNTS_MM / 2, CAMERA_MAX_MA = 1000 };
 static bool camera_move, camera_ready, tracking_height, segment_done;
 static int64_t camera_position;
 static int32_t mark_height;
@@ -182,7 +187,10 @@ static bool prepare_segment(void)
     lift_checkpoint_t last;
     if (!tracking_height) {
         if (!config_lift_read(&last)) {
-            if (camera_move) trip("HEIGHT_UNSET");
+            if (camera_move) {
+                log_printf("[STEP] 相机高度未标定，先执行 step mark <高度_0.01mm>\r\n");
+                trip("HEIGHT_UNSET");
+            }
             return !camera_move;
         }
         if (llabs(position - last.position) <= CAMERA_TOLERANCE)
@@ -209,8 +217,8 @@ static bool prepare_segment(void)
             trip("HEIGHT_RANGE");
             return false;
         }
-        /* Positive pulses lower the slide. The drive accepts at most 10 mm. */
-        if (delta < -10LL * COUNTS_MM) delta = -10LL * COUNTS_MM;
+        /* Positive pulses lower the slide. The whole remaining travel goes out
+         * as one command; only the physical stroke bound above limits it. */
         pulses = (int32_t)((delta * PULSES_MM + (delta > 0 ? 32768 : -32768)) / COUNTS_MM);
         speed = 60;
         timeout_ms = 2000U + (uint32_t)((uint64_t)labs(pulses)*90000U/(PULSES_MM*speed));
@@ -266,22 +274,33 @@ static void handle_position(const uint8_t *p)
     uint32_t now = millis();
     /* A 1-turn test settled 98 counts beyond target with reached set.
        Require three consecutive in-band readings with little motion.
-       Waiting for the samples must not extend the stall watchdog. */
-    if (!(flags & 2U) || error > tolerance) {
+       Waiting for the samples must not extend the stall watchdog. The driver
+       sometimes raises "reached" a few samples late, so an in-band slide that
+       stays motionless for 300 ms also counts as finished. */
+    if (error > tolerance) {
+        in_band = false;
         settled = 0;
-    } else if (!settled || llabs(position-settle_anchor) > 40) {
+    } else if (!in_band) {
+        in_band = true;
+        band_start = now;
+        settle_anchor = position;
+        settled = 1;
+    } else if (llabs(position-settle_anchor) > 40) {
+        band_start = now;
         settle_anchor = position;
         settled = 1;
     } else {
         ++settled;
     }
-    if (settled >= 3) {
+    if (settled >= 3 && ((flags & 2U) || (in_band && now - band_start >= 300U))) {
         running = false;
         segment_done = true;
         schedule(ST_STOP, 0);
     } else if (now - started >= timeout_ms) {
         trip("MOVE_TIMEOUT");
-    } else if (now - last_progress >= 500U) {
+    } else if (now - last_progress >= 500U && error > tolerance) {
+        /* A slide that already sits within the settle band is finished, not
+         * stalled; the drive often reports "reached" a few samples late. */
         trip("NO_ENCODER_PROGRESS");
     } else {
         if (best_error-error >= 12) {
@@ -413,7 +432,7 @@ static void reply(const uint8_t *p)
         }
         if (!auto_resume_eligible || !fault || strcmp(fault,"RS485_OR_ACK") ||
             auto_resume_count>=AUTO_RESUME_MAX || (rem64!=0 && (rem64>0)!=(pulses>0)) ||
-            llabs(rem64)>llabs((int64_t)pulses) || llabs(rem64)>32000 ||
+            llabs(rem64)>llabs((int64_t)pulses) || llabs(rem64)>STEPPER_MAX_PULSES ||
             (rem64!=0 && llabs(rem64)<8)) {
             log_printf("[STEP] reconnect valid, remaining=%ld pulses not auto-resumed\r\n",(long)rem64);
             auto_resume_eligible=false;
@@ -541,7 +560,8 @@ bool stepper_prepare_camera(void)
 
 bool stepper_move(int32_t requested, uint16_t rpm)
 {
-    if (!rpm || rpm>120 || requested < -32000 || requested > 32000 ||
+    if (!rpm || rpm>120 || requested < -STEPPER_MAX_PULSES ||
+        requested > STEPPER_MAX_PULSES ||
         labs(requested) < 8) return false;
     return begin_move(requested, rpm, false);
 }

@@ -40,8 +40,10 @@ enum { COUNT = sizeof legs / sizeof legs[0], DWELL_MS = 2000, ZONE_TIMEOUT_MS = 
        LIFT_TIMEOUT_MS = 330000 }; /* 1 mm/s plus segment stop and verification time */
 enum { CENTER_TOL_10 = 50, CENTER_MAX_10 = 800, CENTER_STEP_MM = 40,
        CENTER_TIMEOUT_MS = 30000, CENTER_MAX_MOVES = 10 };
+/* Route 1 steps aside so the camera can frame the QR code off the line. */
+enum { SCAN_SHIFT_MM = 100, SCAN_SHIFT_TOL_MM = 15, SCAN_SHIFT_TIMEOUT_MS = 15000 };
 typedef enum { IDLE, ARMED, RUN, WAIT, DONE, FAULT, ALIGN, TRIM, LIFT, NUDGE, SCAN,
-               CAMERA_SYNC, BUTTON_WAIT } route_phase_t;
+               CAMERA_SYNC, BUTTON_WAIT, SHIFT_LEFT, SHIFT_RIGHT } route_phase_t;
 static route_phase_t phase;
 static unsigned leg;
 static uint32_t started, settled;
@@ -75,6 +77,7 @@ bool route11_active(void)
 {
     return phase == LIFT || phase == ARMED || phase == RUN || phase == WAIT ||
            phase == ALIGN || phase == TRIM || phase == NUDGE || phase == SCAN ||
+           phase == SHIFT_LEFT || phase == SHIFT_RIGHT ||
            phase == CAMERA_SYNC || phase == BUTTON_WAIT;
 }
 
@@ -111,7 +114,8 @@ static const char *action_name(route_action_t action)
 void route11_report(uint32_t now)
 {
     static const char *const names[] = {"IDLE","ARMED","RUN","WAIT","DONE","FAULT",
-                                        "ALIGN","TRIM","ARMED","NUDGE","SCAN","ARMED","ARMED"};
+                                        "ALIGN","TRIM","ARMED","NUDGE","SCAN","ARMED","ARMED",
+                                        "SHIFT_L","SHIFT_R"};
     uint32_t dt = now - settled;
     uint32_t left = (phase == WAIT || phase == SCAN) && dt < DWELL_MS ? DWELL_MS - dt : 0U;
     const bool valid = phase != LIFT && start_zone != 0 && leg < COUNT;
@@ -122,6 +126,12 @@ void route11_report(uint32_t now)
     if (phase == SCAN) {
         name = "QR";
         unit = "-";
+    } else if (phase == SHIFT_LEFT || phase == SHIFT_RIGHT) {
+        name = phase == SHIFT_LEFT ? "LEFT" : "RIGHT";
+        unit = "mm";
+        target = SCAN_SHIFT_MM;
+        actual = labs(g_motion_done);
+        remaining = target > actual ? target - actual : 0;
     } else if (phase == NUDGE) {
         name = "RIGHT";
         unit = "mm";
@@ -361,6 +371,43 @@ static void poll_center_nudge(uint32_t now, bool stationary)
     request_center(now);
 }
 
+/* Route 1: back off, shift 100 mm left to frame the code, scan, shift back. */
+static void poll_scan_shift(uint32_t now, bool stationary)
+{
+    if (now - started >= SCAN_SHIFT_TIMEOUT_MS) {
+        route11_abort("SHIFT_TIMEOUT", now);
+        return;
+    }
+    if (abs(imu_yaw_cd() - planned_heading_deg * 100) > 550) {
+        route11_abort("ANGLE", now);
+        return;
+    }
+    if (motion_busy()) return;
+    bool recorded;
+    int32_t distance;
+    motion_get_brake_record(NULL, &distance, &recorded);
+    if (!recorded || labs(labs(distance) - SCAN_SHIFT_MM) > SCAN_SHIFT_TOL_MM) {
+        route11_abort(g_motion_move_stalled ? "STALL" : "SHIFT_DISTANCE", now);
+        return;
+    }
+    if (!stationary || abs(imu_rate_d10()) > 10) return;
+    if (phase == SHIFT_LEFT) {
+        settled = now;
+        phase = SCAN;
+        reason = "WAIT_QR";
+        if (!competition_scan()) {
+            route11_abort("QR_BUSY", now);
+            return;
+        }
+        route11_report(now);
+        return;
+    }
+    settled = now;
+    phase = WAIT;
+    reason = "QR_OK";
+    route11_report(now);
+}
+
 static void poll_center(uint32_t now, bool stationary)
 {
     if (now - center_started >= CENTER_TIMEOUT_MS) {
@@ -490,6 +537,10 @@ void route11_poll(uint32_t now, bool stationary)
         poll_center_nudge(now, stationary);
         return;
     }
+    if (phase == SHIFT_LEFT || phase == SHIFT_RIGHT) {
+        poll_scan_shift(now, stationary);
+        return;
+    }
     if (phase == ALIGN || phase == TRIM) {
         poll_center(now, stationary);
         return;
@@ -535,6 +586,15 @@ void route11_poll(uint32_t now, bool stationary)
                 route11_abort("QR_TIMEOUT", now);
                 return;
             }
+            if (start_zone == 1U && leg == 1U) {
+                started = now;
+                settled = 0;
+                phase = SHIFT_RIGHT;
+                reason = "SHIFT_RIGHT";
+                motion_route_move_at(0, -SCAN_SHIFT_MM, planned_heading_deg);
+                route11_report(now);
+                return;
+            }
             phase = WAIT;
             reason = "QR_OK";
             route11_report(now);
@@ -564,15 +624,14 @@ void route11_poll(uint32_t now, bool stationary)
         return;
     }
     if (!stationary || abs(imu_rate_d10()) > 10) return;
-    /* Scan during the dwell after backing up. Only this ticket can release leg 3. */
+    /* Route 1 leaves the line before reading the code; only a valid ticket
+     * releases leg 3 once the car is back on it. */
     if (start_zone == 1U && leg == 1U) {
-        settled = now;
-        phase = SCAN;
-        reason = "WAIT_QR";
-        if (!competition_scan()) {
-            route11_abort("QR_BUSY", now);
-            return;
-        }
+        started = now;
+        settled = 0;
+        phase = SHIFT_LEFT;
+        reason = "SHIFT_LEFT";
+        motion_route_move_at(0, SCAN_SHIFT_MM, planned_heading_deg);
         route11_report(now);
         return;
     }

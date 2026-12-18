@@ -689,6 +689,51 @@ static void check_center(void)
 typedef enum { RUN_ALL, AT_QR, AT_CIRCLE } route_stop_t;
 static const char task_example[] = "132+231+213+132";
 
+/* 扫码成功后右移 100 mm 回到路线，停 2 s 后进入下一段。 */
+static void finish_scan_return(void)
+{
+    assert(strstr(report,"#R11,SHIFT_R,2,22,RIGHT,mm,100,"));
+    assert(motion_busy());
+    route_tick(0,0,0);
+    assert(vy < 0 && abs(vx) < 18 && !wz);
+    route_tick(0,-250,0);          /* 0.4 mm per Y count */
+    for (int j=0; j<15 && motion_busy(); ++j) route_tick(0,0,0);
+    assert(!motion_busy() && !vx && !vy && !wz);
+    assert(strstr(report,"QR_OK"));
+    for (int j=0; j<39; ++j) route_tick(0,0,0);
+    route11_poll(now+49U, true);
+    assert(!motion_busy());
+    now += 50U;
+    route11_poll(now, true);
+    assert(motion_busy());
+}
+
+/* 后退到位后先左移 100 mm 再扫码；扫码后右移回路线。 */
+static void finish_scan_shift(route_stop_t stop_at)
+{
+    for (int j = 0; j < 20 && !strstr(report, "SHIFT_L"); ++j) route_tick(0,0,0);
+    assert(strstr(report,"#R11,SHIFT_L,2,22,LEFT,mm,100,"));
+    assert(motion_busy());
+    route_tick(0,0,0);
+    assert(vy > 0 && abs(vx) < 18 && !wz);
+    route_tick(0,250,0);
+    for (int j=0; j<15 && motion_busy(); ++j) route_tick(0,0,0);
+    assert(!motion_busy() && !vx && !vy && !wz);
+    assert(strstr(report,"#R11,SCAN,2,22,QR,") && strstr(report,"WAIT_QR"));
+    task_code_t task;
+    assert(competition_scan_pending() && !competition_get_task(&task));
+    if (stop_at == AT_QR) return;
+    char reply[34];
+    assert(scan_reply_format(reply, scan_ticket, task_example));
+    competition_receive(reply);
+    route11_poll(now,true);
+    finish_scan_return();
+    assert(competition_get_task(&task));
+    assert(task.batch[0][0].color == 1 && task.batch[0][0].process_slot == 2);
+    assert(task.batch[1][0].color == 2 && task.batch[1][0].process_slot == 1);
+    assert(task.batch[1][0].store_slot == 1);
+}
+
 static void run_zone_route(unsigned zone, route_stop_t stop_at)
 {
     /* Independent expected body-frame commands, including the consecutive turns. */
@@ -749,6 +794,12 @@ static void run_zone_route(unsigned zone, route_stop_t stop_at)
             assert(target == (turn[i] * 100 + correction_cd) * 10);
             route_tick(0,0,turn[i] * 100 + correction_cd);
         }
+        if (zone == 1U && i == 1U) {
+            finish_scan_shift(stop_at);
+            if (stop_at == AT_QR) return;
+            assert(scan_requests == 1);
+            continue;
+        }
         for (int j=0; j<20 && motion_busy(); ++j) route_tick(0,0,0);
         if (zone == 1 && i == 4) {
             assert(strstr(report, "#R11,NUDGE,6,22,RIGHT,mm,50,"));
@@ -766,21 +817,6 @@ static void run_zone_route(unsigned zone, route_stop_t stop_at)
             check_center();
         } else assert(!motion_busy() && !vx && !vy && !wz);
         assert(scan_requests == (zone == 1 && i >= 1 ? 1U : 0U));
-        if (zone == 1 && i == 1) {
-            assert(strstr(report,"#R11,SCAN,2,22,QR,") && strstr(report,"WAIT_QR"));
-            task_code_t task;
-            assert(competition_scan_pending() && !competition_get_task(&task));
-            if (stop_at == AT_QR) return;
-            char reply[34];
-            assert(scan_reply_format(reply, scan_ticket, task_example));
-            competition_receive(reply);
-            route11_poll(now,true);
-            assert(strstr(report,"QR_OK") && !motion_busy());
-            assert(competition_get_task(&task));
-            assert(task.batch[0][0].color == 1 && task.batch[0][0].process_slot == 2);
-            assert(task.batch[1][0].color == 2 && task.batch[1][0].process_slot == 1);
-            assert(task.batch[1][0].store_slot == 1);
-        }
         if (zone == 2) assert(yolo_requests == 0);
         if (i==20) break;
         assert(route11_active());
@@ -828,7 +864,9 @@ static void test_scan_stop(void)
     assert(scan_reply_format(reply, scan_ticket, task_example));
     competition_receive(reply);
     route11_poll(now,true);
-    assert(motion_busy() && strstr(report,"#R11,RUN,3,22,FORWARD,mm,950,"));
+    assert(strstr(report,"#R11,SHIFT_R,2,22,RIGHT,mm,100,"));
+    finish_scan_return();
+    assert(strstr(report,"#R11,RUN,3,22,FORWARD,mm,950,"));
 
     run_zone_route(1, AT_QR);
     assert(scan_reply_format(reply, scan_ticket, task_example));

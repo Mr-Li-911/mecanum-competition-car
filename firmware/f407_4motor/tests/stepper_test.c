@@ -78,7 +78,10 @@ void uart_write(uart_id_t id, const uint8_t *tx, uint32_t n)
         break;
     case 0xfd:
         assert((flags&1) && drive_limit<=(cfg.step_limit_ma ? cfg.step_limit_ma : 1000) && n==13);
-        move_pulses = (tx[2] ? -1 : 1) * (tx[8]*256 + tx[9]);
+        /* 4-byte magnitude: the drive accepts the whole stroke in one command. */
+        move_pulses = (tx[2] ? -1 : 1) * (int32_t)(((uint32_t)tx[6]<<24) |
+                                                   ((uint32_t)tx[7]<<16) |
+                                                   ((uint32_t)tx[8]<<8) | tx[9]);
         assert(tx[10]==2 && tx[11]==0); /* from actual position, immediate */
         moves++; break;
     case 0xfe: stops++; break;
@@ -122,6 +125,12 @@ static void test_camera_lift(void)
     assert(stepper_prepare_camera()); advance(180);
     assert(stepper_camera_ready() && moves == before && !(flags&1));
 
+    /* +-0.5 mm deadband: 0.3 mm off is still "at the camera height". */
+    pos += 3*65536/10;
+    assert(stepper_prepare_camera()); advance(180);
+    assert(stepper_camera_ready() && moves == before && !(flags&1));
+    pos -= 3*65536/10;
+
     /* The driver lost its count while the slide stayed at rest. */
     pos = 0;
     assert(stepper_prepare_camera()); advance(180);
@@ -143,12 +152,11 @@ static void test_camera_lift(void)
     pos = 0; flags |= 2; advance(350);
     assert(stepper_camera_ready() && saved);
 
+    /* The whole 12 mm correction leaves as one command; no 10 mm segmentation. */
     assert(stepper_mark_height(26284)); advance(80);
     assert(stepper_prepare_camera()); advance(150);
-    assert(move_pulses == -32000 && !saved);
-    pos -= 10*65536; flags |= 2; advance(360);
-    assert(move_pulses == -6400 && !saved && stepper_busy());
-    pos -= 2*65536; flags |= 2; advance(350);
+    assert(move_pulses == -38400 && !saved);
+    pos -= 12*65536; flags |= 2; advance(600);
     assert(stepper_camera_ready() && saved && checkpoint.offset == 0);
     pos += 65536;
     assert(stepper_prepare_camera()); advance(180);
@@ -165,7 +173,24 @@ static void test_camera_lift(void)
     assert(!saved && !stepper_camera_ready());
     assert(stepper_prepare_camera()); advance(180);
     expect_fault("HEIGHT_UNSET");
-    puts("PASS: camera height, reboot, both directions, segmentation, failed save, interrupted lift");
+
+    /* No 10 mm cap: a single command may cover the whole stroke. */
+    flags = 0;
+    pos = 0;
+    before = moves;
+    assert(!stepper_move(STEPPER_MAX_PULSES + 1, 60) &&
+           !stepper_move(-STEPPER_MAX_PULSES - 1, 60) && !stepper_move(3200, 0));
+    assert(stepper_move(416000, 120)); advance(200);
+    assert(moves == before + 1 && move_pulses == 416000 && (flags & 1));
+    pos = (int32_t)(416000LL * 65536 / 3200); flags |= 2; advance(500);
+    stepper_report();
+    assert(!stepper_busy() && !(flags & 1) && strstr(status, "fault=none"));
+    assert(stepper_move(-416000, 120)); advance(200);
+    assert(move_pulses == -416000 && (flags & 1));
+    pos = 0; flags |= 2; advance(500);
+    stepper_report();
+    assert(!stepper_busy() && strstr(status, "fault=none"));
+    puts("PASS: camera height, reboot, both directions, one-shot trim, failed save, interrupted lift");
 }
 
 int main(void)
@@ -254,8 +279,11 @@ int main(void)
     pos+=65536+257; flags|=2; advance(700);
     expect_fault("NO_ENCODER_PROGRESS");
     assert(stepper_move(-3200,30)); advance(150);
-    pos-=65536; advance(700); /* never asserted reached */
-    expect_fault("NO_ENCODER_PROGRESS");
+    /* The drive never raises "reached", but the encoder agrees with the
+     * target and the slide stays motionless: finish instead of stalling. */
+    pos-=65536; advance(700);
+    stepper_report();
+    assert(!stepper_busy() && !(flags&1) && strstr(status,"fault=none"));
 
     /* Mid-move RS485 loss: stop/disable is confirmed first; after the link
      * returns, the firmware reads actual position and moves only the remainder. */
