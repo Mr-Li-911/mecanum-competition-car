@@ -486,10 +486,11 @@ static void poll_center(uint32_t now, bool stationary)
         route11_abort("CENTER_COLOR_CHANGED", now);
         return;
     }
-    /* Camera offsets are in tenths of a mm, positive right/back.
-       A partial-color centroid is only a directional cue. */
-    const int32_t forward = -sample.dy10;
-    const int32_t left = -sample.dx10;
+    /* The K230 is mounted 90 degrees from the chassis frame. Bench motion
+       shows that moving forward changes camera dx and moving left changes
+       camera dy. A partial-color centroid is only a directional cue. */
+    const int32_t forward = -sample.dx10;
+    const int32_t left = sample.dy10;
     const bool lateral = abs(left) > abs(forward);
     const int32_t offset = lateral ? left : forward;
     log_printf("[R11] %s color=%u dx10=%ld dy10=%ld\r\n",

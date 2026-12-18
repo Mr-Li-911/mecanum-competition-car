@@ -672,11 +672,11 @@ static void check_center(void)
     camera_reply("NO_TARGET\n");
     route11_poll(now,true);
     assert(yolo_requests == 3 && !motion_busy());
-    check_trim("COARSE 1 62.0 -15.0\n",0,-10);
-    check_trim("CENTER 1 62.0 -15.0\n",0,-40);
-    check_trim("CENTER 1 6.0 -16.0\n",16,0);
-    check_trim("CENTER 1 -10.0 -1.0\n",0,10);
-    check_trim("CENTER 1 2.0 8.0\n", -8,0);
+    check_trim("COARSE 1 62.0 -15.0\n",-10,0);
+    check_trim("CENTER 1 62.0 -15.0\n",-40,0);
+    check_trim("CENTER 1 6.0 -16.0\n",0,-16);
+    check_trim("CENTER 1 -10.0 -1.0\n",10,0);
+    check_trim("CENTER 1 2.0 8.0\n",0,8);
     camera_reply("CENTER 1 5.0 -5.0\n");
     route11_poll(now,true);
     assert(k230_state() == K_WAIT_YOLO && !motion_busy());
