@@ -560,7 +560,7 @@ bool stepper_prepare_camera(void)
 
 bool stepper_move(int32_t requested, uint16_t rpm)
 {
-    if (!rpm || rpm>120 || requested < -STEPPER_MAX_PULSES ||
+    if (!rpm || rpm > STEPPER_DEFAULT_RPM || requested < -STEPPER_MAX_PULSES ||
         requested > STEPPER_MAX_PULSES ||
         labs(requested) < 8) return false;
     return begin_move(requested, rpm, false);
