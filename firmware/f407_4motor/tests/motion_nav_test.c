@@ -13,6 +13,7 @@
 #include "nav.h"
 #include "profile.h"
 #include "route11.h"
+#include "competition.h"
 #include "stepper.h"
 #include "k230.h"
 #include "uart.h"
@@ -27,6 +28,7 @@ static char report[180];
 static bool lift_busy, lift_ready;
 bool stepper_prepare_camera(void) { return !lift_busy; }
 bool stepper_busy(void) { return lift_busy; }
+bool stepper_ready(void) { return !lift_busy; }
 bool stepper_camera_ready(void) { return lift_ready; }
 void stepper_stop(void) { lift_busy = lift_ready = false; }
 uint32_t millis(void) { return now; }
@@ -47,6 +49,8 @@ static int32_t pending_left, pending_forward;
 static char camera_command[128];
 static const char *camera_rx;
 static unsigned yolo_requests;
+static unsigned scan_requests;
+static uint32_t scan_ticket;
 void uart_init(uart_id_t id, uint32_t baud) { assert(id == K230_UART && baud == 115200); }
 void uart_rx_clear(uart_id_t id) { assert(id == K230_UART); camera_rx = ""; }
 uint32_t uart_rx_last_tick(uart_id_t id) { assert(id == K230_UART); return now; }
@@ -90,6 +94,13 @@ void log_printf(const char *fmt, ...)
     va_start(args,fmt);
     vsnprintf(report,sizeof report,fmt,args);
     va_end(args);
+    if (!strncmp(report, "\r\n@SCAN ", 8)) {
+        assert(!motion_busy() && !vx && !vy && !wz);
+        assert(strlen(report) == 18 && !strcmp(report + 16, "\r\n"));
+        report[16] = 0;
+        assert(scan_request_parse(report + 2, &scan_ticket));
+        ++scan_requests;
+    }
 }
 
 const inertial_t *imu_data(void) {return &mock;}
@@ -108,6 +119,7 @@ static void reset(void)
     camera_rx = "";
     camera_command[0] = 0;
     yolo_requests = 0;
+    scan_requests = 0;
     k230_init();
     camera_reply("READY\n");
     memset(mock_wheel_rpm, 0, sizeof mock_wheel_rpm);
@@ -674,7 +686,10 @@ static void check_center(void)
     assert(strstr(report,"CENTERED") && !motion_busy() && yolo_requests == 9);
 }
 
-static void run_zone_route(unsigned zone, bool stop_at_circle)
+typedef enum { RUN_ALL, AT_QR, AT_CIRCLE } route_stop_t;
+static const char task_example[] = "132+231+213+132";
+
+static void run_zone_route(unsigned zone, route_stop_t stop_at)
 {
     /* Independent expected body-frame commands, including the consecutive turns. */
     const int dx[21] = {[1] = zone == 1 ? -1040 : 1040, [2] = zone == 1 ? 950 : 800, [7] = -850,
@@ -747,9 +762,25 @@ static void run_zone_route(unsigned zone, bool stop_at_circle)
             assert(yolo_requests == 0 && route11_active());
             route_tick(0,0,0);
             assert(strstr(report, "#R11,ALIGN,6,22,CENTER,") && yolo_requests == 1);
-            if (stop_at_circle) return;
+            if (stop_at == AT_CIRCLE) return;
             check_center();
         } else assert(!motion_busy() && !vx && !vy && !wz);
+        assert(scan_requests == (zone == 1 && i >= 1 ? 1U : 0U));
+        if (zone == 1 && i == 1) {
+            assert(strstr(report,"#R11,SCAN,2,22,QR,") && strstr(report,"WAIT_QR"));
+            task_code_t task;
+            assert(competition_scan_pending() && !competition_get_task(&task));
+            if (stop_at == AT_QR) return;
+            char reply[34];
+            assert(scan_reply_format(reply, scan_ticket, task_example));
+            competition_receive(reply);
+            route11_poll(now,true);
+            assert(strstr(report,"QR_OK") && !motion_busy());
+            assert(competition_get_task(&task));
+            assert(task.batch[0][0].color == 1 && task.batch[0][0].process_slot == 2);
+            assert(task.batch[1][0].color == 2 && task.batch[1][0].process_slot == 1);
+            assert(task.batch[1][0].store_slot == 1);
+        }
         if (zone == 2) assert(yolo_requests == 0);
         if (i==20) break;
         assert(route11_active());
@@ -780,26 +811,164 @@ static void run_zone_route(unsigned zone, bool stop_at_circle)
                                     : "#R11,DONE,21,21,RIGHT,mm,1040,"));
 }
 
+static void test_scan_stop(void)
+{
+    char reply[34];
+    task_code_t task;
+    run_zone_route(1, AT_QR);
+    assert(scan_reply_format(reply, scan_ticket + 1, task_example));
+    competition_receive(reply);
+    assert(scan_reply_format(reply, scan_ticket, task_example));
+    reply[13] = '2';
+    reply[15] = '1';
+    competition_receive(reply);
+    now += 2400;
+    route11_poll(now,true);
+    assert(!motion_busy() && competition_scan_pending() && scan_requests == 1);
+    assert(scan_reply_format(reply, scan_ticket, task_example));
+    competition_receive(reply);
+    route11_poll(now,true);
+    assert(motion_busy() && strstr(report,"#R11,RUN,3,22,FORWARD,mm,950,"));
+
+    run_zone_route(1, AT_QR);
+    assert(scan_reply_format(reply, scan_ticket, task_example));
+    now += 8500;
+    route11_poll(now,true);
+    assert(!route11_active() && !motion_busy() && strstr(report,"QR_TIMEOUT"));
+    competition_receive(reply);
+    assert(!competition_get_task(&task));
+
+    run_zone_route(1, AT_QR);
+    assert(scan_reply_format(reply, scan_ticket, task_example));
+    route11_abort("STOP",now);
+    competition_receive(reply);
+    assert(!route11_active() && !motion_busy() && !competition_get_task(&task));
+    puts("PASS: route 1 QR delay, wrong ticket, CRC, timeout, STOP and late reply");
+}
+
+static void button_level(bool pressed, uint32_t ms)
+{
+    route11_button_poll(now, pressed, true);
+    now += ms;
+    route11_button_poll(now, pressed, true);
+    route11_poll(now, true);
+}
+
+static void test_button(void)
+{
+    reset();
+    button_level(true, 2000);
+    button_level(false, 40);
+    button_level(true, 20);
+    button_level(false, 40);
+    assert(!route11_active() && !motion_busy());
+
+    lift_busy = true;
+    button_level(true, 40);
+    lift_busy = false;
+    button_level(true, 2000);
+    button_level(false, 40);
+    assert(!route11_active());
+    button_level(true, 40);
+    assert(route11_active() && strstr(report,"BUTTON_WAIT"));
+    button_level(true, 2000);
+    assert(!motion_busy() && !*camera_command);
+    button_level(false, 40);
+    button_level(false, 500);
+    button_level(true, 40);
+    assert(!route11_active() && !motion_busy() && !*camera_command);
+    button_level(false, 40);
+
+    now = UINT32_MAX - 250U;
+    button_level(true, 40);
+    button_level(false, 40);
+    button_level(false, 999);
+    assert(strstr(report,"BUTTON_WAIT") && !*camera_command);
+    button_level(false, 1);
+    assert(strstr(report,"WAIT_HEIGHT"));
+    route11_poll(now, true);
+    zone_reply(2);
+    route11_poll(now, true);
+    assert(motion_busy());
+    button_level(true, 40);
+    assert(!motion_busy() && !route11_active() && strstr(report,"BUTTON_STOP"));
+    button_level(true, 1500);
+    button_level(false, 40);
+    assert(!route11_active());
+    puts("PASS: PE2 held at boot, bounce, rejected press, cancellation, delay, wrap and stop");
+}
+
+static void test_camera_boot_sync(void)
+{
+    reset();
+    k230_init(); /* MCU-only reset: the camera is already running. */
+    assert(route11_auto(now,true));
+    camera_reply("OK STOP\n"); /* Unsolicited acknowledgement. */
+    assert(!k230_ready());
+    route11_poll(now,true);
+    assert(!strcmp(camera_command,"STOP\n") && !motion_busy());
+    camera_command[0] = 0;
+    now += 1999;
+    k230_poll();
+    route11_poll(now,true);
+    assert(!*camera_command && !motion_busy());
+    ++now;
+    k230_poll();
+    route11_poll(now,true);
+    assert(!strcmp(camera_command,"STOP\n"));
+    camera_reply("OK STOP\nLEFT\n");
+    route11_poll(now,true);
+    assert(!strncmp(camera_command,"START ",6) && !motion_busy());
+    zone_reply(1);
+    route11_poll(now,true);
+    assert(motion_busy() && strstr(report,"#R11,RUN,1,22,LEFT,mm,150,"));
+    route11_abort("STOP",now);
+    assert(!route11_active());
+
+    reset();
+    k230_init();
+    assert(route11_auto(now,true));
+    route11_poll(now,true);
+    now += 15000;
+    k230_poll();
+    route11_poll(now,true);
+    assert(!motion_busy() && !route11_active() && strstr(report,"K230_TIMEOUT"));
+    camera_reply("READY\nOK STOP\n");
+    route11_poll(now,true);
+    assert(!motion_busy() && !route11_active());
+
+    reset();
+    k230_init();
+    assert(route11_auto(now,true));
+    route11_poll(now,true);
+    route11_abort("STOP",now);
+    camera_reply("OK STOP\n");
+    route11_poll(now,true);
+    assert(!motion_busy() && !route11_active());
+    puts("PASS: K230 missed READY, retry, fresh zone, timeout and cancellation");
+}
+
 static void test_route11(void)
 {
     reset();
-    route11_boot_arm();
-    assert(!route11_boot_poll(now,false) && !route11_active());
-    assert(route11_boot_poll(now,true) && route11_active());
-    assert(strstr(report,"上电自动启动") && !motion_busy());
+    assert(!route11_auto(now,false) && !route11_active());
+    assert(route11_auto(now,true) && route11_active());
+    assert(strstr(report,"WAIT_HEIGHT") && !motion_busy());
     lift_busy=true;
     route11_poll(now,true);
     assert(!*camera_command);
     lift_busy=false;
     k230_init();
     route11_poll(now,true);
-    assert(route11_active() && !*camera_command);
+    assert(route11_active() && !strcmp(camera_command,"STOP\n"));
     camera_reply("READY\n");
     route11_poll(now,true);
     assert(!strncmp(camera_command,"START ",6));
+    camera_reply("OK STOP\n");
+    route11_poll(now,true);
+    assert(route11_active() && !motion_busy());
     route11_abort("STOP",now);
-    route11_boot_cancel();
-    assert(!route11_boot_poll(now,true) && !route11_active());
+    assert(!route11_active());
 
     reset();
     assert(route11_auto(now,true));
@@ -826,28 +995,29 @@ static void test_route11(void)
     camera_reply("LEFT\n");
     route11_poll(now, true);
     assert(!route11_active() && !motion_busy());
-    run_zone_route(1, false);
-    run_zone_route(2, false);
-    puts("PASS: both 21-leg routes, signed turns, 2000 ms dwell, zone selection and end stop");
+    run_zone_route(1, RUN_ALL);
+    run_zone_route(2, RUN_ALL);
+    test_scan_stop();
+    puts("PASS: 22/21-leg routes, QR on route 1 only, signed turns, 2000 ms dwell and end stop");
 
-    run_zone_route(1,true);
+    run_zone_route(1, AT_CIRCLE);
     for (int i = 0; i < 3; ++i) {
         camera_reply("NO_TARGET\n");
         route11_poll(now,true);
     }
     assert(!route11_active() && !motion_busy() && strstr(report,"CENTER_LOST"));
-    run_zone_route(1,true);
+    run_zone_route(1, AT_CIRCLE);
     route11_abort("STOP",now);
     assert(!strcmp(camera_command,"STOP\n"));
     camera_reply("CENTER 1 20 0\nOK STOP\n");
     route11_poll(now,true);
     assert(!route11_active() && !motion_busy());
-    run_zone_route(1,true);
+    run_zone_route(1, AT_CIRCLE);
     camera_reply("CENTER 1 20 0\n");
     now += 301;
     route11_poll(now,true);
     assert(!route11_active() && !motion_busy() && strstr(report,"CENTER_RX"));
-    run_zone_route(1,true);
+    run_zone_route(1, AT_CIRCLE);
     route11_poll(now+30000,true);
     assert(!route11_active() && !motion_busy() && strstr(report,"CENTER_TIMEOUT"));
     puts("PASS: center corrections, confirmation, lost circle, STOP, stale reply and timeout");
@@ -938,6 +1108,8 @@ static void test_route11(void)
 int main(void)
 {
     test_route_correction();
+    test_button();
+    test_camera_boot_sync();
     test_route11();
     automatic_braking();
     left_distance_braking();

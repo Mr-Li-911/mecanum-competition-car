@@ -26,7 +26,7 @@ bool competition_action(const task_code_t *plan, unsigned index, action_t *out)
     return true;
 }
 
-static bool active(void)
+bool competition_scan_pending(void)
 {
     if (waiting && millis()-started>=8500U) waiting=false;
     return waiting;
@@ -34,7 +34,7 @@ static bool active(void)
 
 bool competition_scan(void)
 {
-    if (active()) return false;
+    if (competition_scan_pending()) return false;
     code[0]=0;
     waiting=true;
     started=millis();
@@ -58,7 +58,7 @@ bool competition_get_task(task_code_t *out)
 
 void competition_receive(const char *line)
 {
-    if (!active() || !scan_reply_parse(line,ticket,&task)) {
+    if (!competition_scan_pending() || !scan_reply_parse(line,ticket,&task)) {
         log_printf("[QR] REJECT\r\n");
         return;
     }
@@ -71,7 +71,7 @@ void competition_receive(const char *line)
 void competition_report(void)
 {
     if (!code[0]) {
-        log_printf("[QR] %s\r\n",active()?"WAIT":"NO_CODE");
+        log_printf("[QR] %s\r\n",competition_scan_pending()?"WAIT":"NO_CODE");
         return;
     }
     log_printf("[QR] %s\r\n",code);

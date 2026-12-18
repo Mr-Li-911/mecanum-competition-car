@@ -14,7 +14,7 @@ SUITES = {
     "inertial": ("inertial",),
     "speed_ctrl": ("speed_ctrl",),
     "braking": ("profile",),
-    "motion_nav": ("motion", "nav", "profile", "route11", "k230"),
+    "motion_nav": ("motion", "nav", "profile", "route11", "k230", "competition", "task_code"),
     "stepper": ("stepper",),
     "servo": ("servo",),
     "log": ("log",),

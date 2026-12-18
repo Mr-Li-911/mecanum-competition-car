@@ -170,7 +170,13 @@ static void test_camera_lift(void)
 
 int main(void)
 {
-    stepper_init(); advance(200);
+    drop=0x3a;
+    stepper_init(); advance(250);
+    stepper_report();
+    assert(!stepper_ready() && strstr(status,"OFF_UNCONFIRMED"));
+    drop=0;
+    advance(600);
+    assert(stepper_ready());
     assert(moves==0 && stops && disables && !stepper_move(3200,30));
     info_only=true;
     assert(stepper_info() && stepper_busy() && !stepper_info());

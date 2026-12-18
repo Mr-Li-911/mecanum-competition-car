@@ -1,4 +1,4 @@
-#define APP_VERSION "1.5.0-odo23"
+#define APP_VERSION "1.5.0-odo27"
 
 #include <stdlib.h>
 
@@ -32,10 +32,64 @@ static void led_init(void)
     GPIOC->BSRR = 1UL << 13U;
 }
 
-static void led_poll(void)
+/* PE2: normally open button to GND. PE3: 16-pixel WS2812 data input. */
+static void panel_init(void)
+{
+    RCC->AHB1ENR |= RCC_AHB1ENR_GPIOEEN;
+    GPIOE->BSRR = GPIO_BSRR_BR3;
+    GPIOE->OTYPER &= ~GPIO_OTYPER_OT_3;
+    GPIOE->OSPEEDR |= GPIO_OSPEEDR_OSPEED3;
+    GPIOE->PUPDR = (GPIOE->PUPDR & ~(GPIO_PUPDR_PUPDR2 | GPIO_PUPDR_PUPDR3)) |
+                   GPIO_PUPDR_PUPDR2_0;
+    GPIOE->MODER = (GPIOE->MODER & ~(GPIO_MODER_MODER2 | GPIO_MODER_MODER3)) |
+                   GPIO_MODER_MODER3_0;
+}
+
+/* 168 MHz core, 800 kbit/s. Send one pixel per critical section (~30 us)
+ * so a UART byte arriving at 115200 baud can be serviced between pixels. */
+static void ring_frame(bool on)
+{
+    enum { PIXELS = 16, BIT_CYCLES = 210, ZERO_HIGH = 52, ONE_HIGH = 113 };
+    const uint32_t grb = on ? 0x101010U : 0U;
+    const uint32_t mask = __get_PRIMASK();
+    for (unsigned pixel = 0; pixel < PIXELS; ++pixel) {
+        __disable_irq();
+        for (uint32_t bit = 1U << 23; bit; bit >>= 1) {
+            const uint32_t high = (grb & bit) ? ONE_HIGH : ZERO_HIGH;
+            const uint32_t start = DWT->CYCCNT;
+            GPIOE->BSRR = GPIO_BSRR_BS3;
+            while (DWT->CYCCNT - start < high) {}
+            GPIOE->BSRR = GPIO_BSRR_BR3;
+            while (DWT->CYCCNT - start < BIT_CYCLES - 16U) {}
+        }
+        __set_PRIMASK(mask);
+    }
+}
+
+/* Send a black frame on boot to clear a separately powered ring. Leave
+ * PE3 low between frames for the latch, including after a quick cancel. */
+static void ring_poll(bool on)
+{
+    static bool requested;
+    static unsigned remaining = 3;
+    static uint32_t last_frame;
+    if (requested != on) {
+        requested = on;
+        remaining = 3;
+    }
+    if (!remaining || millis() - last_frame < 2U) return;
+    if (clock_sysclk_hz() != 168000000U || !(DWT->CTRL & DWT_CTRL_CYCCNTENA_Msk) ||
+        !(CoreDebug->DEMCR & CoreDebug_DEMCR_TRCENA_Msk)) return;
+    ring_frame(on);
+    last_frame = millis();
+    --remaining;
+}
+
+static void led_poll(bool ready, bool fault)
 {
     static bool on;
-    const bool want = ((millis() / 500U) & 1U) != 0U;
+    const uint32_t interval = fault ? 125U : 500U;
+    const bool want = (!fault && ready) || ((millis() / interval) & 1U) != 0U;
     if (want != on) {
         on = want;
         GPIOC->BSRR = on ? (1UL << 29U) : (1UL << 13U);
@@ -87,23 +141,36 @@ static bool all_stopped(void)
 int main(void)
 {
     clock_init();
+    /* Brake immediately on reset. Buffer early READY and console STOP frames
+     * while the supplies settle, before starting sensor initialization. */
+    motor_init();
     led_init();
+    panel_init();
     uart_init(CONSOLE_UART, BOARD_UART_BAUD);
+    k230_init();
     stepper_init();
     print_banner();
+    log_printf("[启动] 上电满 1 秒后初始化，等待 PE2 按键\r\n");
+    while (millis() < 1000U) {
+        log_poll();
+        ring_poll(false);
+        led_poll(false, false);
+    }
 
     const bool config_ok = config_load();
     cfg_t *config = config_get();
     profile_config = config->profile;
 
-    motor_init();
     servo_init();
-    k230_init();
     encoder_init();
     speed_ctrl_init();
     speed_ctrl_set_gains(config->wheel_kp100, config->wheel_ki100);
     motion_init();
-    const bool imu_online = imu_init();
+    bool imu_online = imu_init();
+    for (unsigned retry = 0; !imu_online && retry < 2U; ++retry) {
+        delay_ms(100U);
+        imu_online = imu_init();
+    }
     log_printf("[IMU] %s\r\n", imu_online ? "sensor online" : "sensor offline, pose disabled");
     nav_init();
     chassis_init();
@@ -133,13 +200,12 @@ int main(void)
             autorun_active = true;
         }
     } else {
-        log_printf("[提示] 等待命令（? 查看帮助）\r\n");
+        log_printf("[启动] 等待静止、航向和丝杆就绪\r\n");
     }
 
     uint32_t last_speed = millis();
     uint32_t last_brake_check = last_speed;
     uint32_t last_rearm = millis();
-    route11_boot_arm();
 
     while (true) {
         log_poll();
@@ -155,11 +221,10 @@ int main(void)
         k230_poll();
 
         const uint32_t now = millis();
-        if (!route11_active() && !nav_busy()) {
-            route11_boot_poll(now, all_stopped());
-        }
+        const bool stationary = !nav_busy() && !teach_active() && all_stopped();
+        route11_button_poll(now, (GPIOE->IDR & GPIO_IDR_ID2) == 0U, stationary);
         if (route11_active()) {
-            route11_poll(now, all_stopped());
+            route11_poll(now, stationary);
         }
         const uint32_t elapsed = now - last_speed;
         if (now - last_brake_check >= 10U || elapsed >= SPEED_PERIOD_MS) {
@@ -195,6 +260,10 @@ int main(void)
                 nav_run_path();
             }
         }
-        led_poll();
+        const bool active = route11_active();
+        ring_poll(active);
+        const bool fault = route11_faulted() || (!active && now > 4000U &&
+                           (!imu_ok() || !stepper_ready()));
+        led_poll(!active && route11_button_ready(stationary), fault);
     }
 }
