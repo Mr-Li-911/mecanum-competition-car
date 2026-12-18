@@ -496,8 +496,8 @@ def measure_target():
 
     anchor = None
     stable_since = None
-    deadline = time.time() + CENTER_SEARCH_TIMEOUT_MS / 1000.0
-    while time.time() < deadline:
+    search_started = time.ticks_ms()
+    while time.ticks_diff(time.ticks_ms(), search_started) < CENTER_SEARCH_TIMEOUT_MS:
         img = masked_snapshot()
         blob, color = target_blobs(img, True)
         complete = blob is not None
@@ -517,8 +517,8 @@ def measure_target():
                   abs(cy - anchor[3]) <= CENTER_JITTER_PX)
         if not stable:
             anchor = (color, complete, cx, cy, x, y, w, h)
-            stable_since = time.time()
-        elif time.time() - stable_since >= CENTER_STABLE_MS / 1000.0:
+            stable_since = time.ticks_ms()
+        elif time.ticks_diff(time.ticks_ms(), stable_since) >= CENTER_STABLE_MS:
             img.draw_rectangle(x, y, w, h, color=(0, 255, 0), thickness=2)
             img.draw_cross(anchor[2], anchor[3], color=(0, 255, 0), thickness=2)
             img.draw_cross(YOLO_CX, YOLO_CY, color=(255, 255, 0), thickness=1)
