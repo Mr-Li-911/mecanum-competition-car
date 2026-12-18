@@ -555,7 +555,7 @@ static bool begin_move(int32_t requested, uint16_t rpm, bool camera)
 
 bool stepper_prepare_camera(void)
 {
-    return begin_move(0, 60, true);
+    return begin_move(0, STEPPER_DEFAULT_RPM, true);
 }
 
 bool stepper_move(int32_t requested, uint16_t rpm)
