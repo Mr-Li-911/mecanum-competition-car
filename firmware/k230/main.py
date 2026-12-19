@@ -103,7 +103,9 @@ YOLO_PX2MM_X = 50.0 / 60
 YOLO_PX2MM_Y = 50.0 / 108
 CENTER_JITTER_PX = 5
 CENTER_STABLE_MS = 1000
-CENTER_SEARCH_TIMEOUT_MS = 5000
+CENTER_SEARCH_TIMEOUT_MS = 3000
+COARSE_CONFIRM_FRAMES = 2
+CENTER_OUTLIER_FRAMES = 3
 
 # ============================================================
 # 启停判断参数
@@ -496,6 +498,10 @@ def measure_target():
 
     anchor = None
     stable_since = None
+    stable_frames = 0
+    outlier_frames = 0
+    stable_cx = []
+    stable_cy = []
     search_started = time.ticks_ms()
     while time.ticks_diff(time.ticks_ms(), search_started) < CENTER_SEARCH_TIMEOUT_MS:
         img = masked_snapshot()
@@ -506,6 +512,10 @@ def measure_target():
         if blob is None:
             anchor = None
             stable_since = None
+            stable_frames = 0
+            outlier_frames = 0
+            stable_cx = []
+            stable_cy = []
             Display.show_image(img)
             continue
 
@@ -516,14 +526,36 @@ def measure_target():
                   abs(cx - anchor[2]) <= CENTER_JITTER_PX and
                   abs(cy - anchor[3]) <= CENTER_JITTER_PX)
         if not stable:
-            anchor = (color, complete, cx, cy, x, y, w, h)
-            stable_since = time.ticks_ms()
-        elif time.ticks_diff(time.ticks_ms(), stable_since) >= CENTER_STABLE_MS:
+            outlier_frames += 1
+            kind_changed = anchor is None or current != anchor[:2]
+            if kind_changed or outlier_frames >= CENTER_OUTLIER_FRAMES:
+                anchor = (color, complete, cx, cy, x, y, w, h)
+                stable_since = time.ticks_ms()
+                stable_frames = 1
+                outlier_frames = 0
+                stable_cx = [cx]
+                stable_cy = [cy]
+        else:
+            stable_frames += 1
+            outlier_frames = 0
+            stable_cx.append(cx)
+            stable_cy.append(cy)
+            if len(stable_cx) > 5:
+                stable_cx.pop(0)
+                stable_cy.pop(0)
+
+        ready = (stable and complete and
+                 time.ticks_diff(time.ticks_ms(), stable_since) >= CENTER_STABLE_MS)
+        if not complete and stable and stable_frames >= COARSE_CONFIRM_FRAMES:
+            ready = True
+        if ready:
+            median_cx = sorted(stable_cx)[len(stable_cx) // 2]
+            median_cy = sorted(stable_cy)[len(stable_cy) // 2]
             img.draw_rectangle(x, y, w, h, color=(0, 255, 0), thickness=2)
-            img.draw_cross(anchor[2], anchor[3], color=(0, 255, 0), thickness=2)
+            img.draw_cross(median_cx, median_cy, color=(0, 255, 0), thickness=2)
             img.draw_cross(YOLO_CX, YOLO_CY, color=(255, 255, 0), thickness=1)
             Display.show_image(img)
-            return anchor[0], anchor[1], anchor[2], anchor[3], anchor[6], anchor[7]
+            return anchor[0], anchor[1], median_cx, median_cy, anchor[6], anchor[7]
 
         img.draw_rectangle(x, y, w, h, color=(255, 255, 0), thickness=2)
         img.draw_cross(YOLO_CX, YOLO_CY, color=(255, 255, 0), thickness=1)

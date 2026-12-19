@@ -169,7 +169,7 @@ static void test_camera(void)
     assert(k230_request("YOLO") && !k230_latest(&s));
     feed("MOVE 12.0 2.0 STOP\nMOVE -1 0.01\nMOVE nan 1\nMOVE 999999999999 0\n");
     assert(!k230_latest(&s));
-    tick+=5001;
+    tick+=6501;
     feed("MOVE 1 2\n");
     assert(k230_state()==K_FAULT && !k230_latest(&s) && !k230_request("YOLO"));
     assert(k230_request("STOP"));

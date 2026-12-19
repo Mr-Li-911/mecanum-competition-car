@@ -22,6 +22,7 @@
 #include "competition.h"
 #include "console.h"
 #include "route11.h"
+#include "mission.h"
 #include "clock.h"
 
 static char line_buffer[CONSOLE_LINE_MAX];
@@ -706,6 +707,7 @@ static const command_t *find_command(const char *name)
 
 static void stop_all(void)
 {
+    if (mission_active()) mission_abort("CONSOLE_STOP", millis());
     route11_abort("STOP", millis());
     teach_stop("STOP");
     stepper_stop();
@@ -726,11 +728,11 @@ static void execute(char *line)
         route11_report(millis());
         return;
     }
-    if (route11_active() && !strcmp(p, "~X")) {
+    if ((mission_active() || route11_active()) && !strcmp(p, "~X")) {
         stop_all();
         return;
     }
-    if (route11_active() && *p == '~') {
+    if ((mission_active() || route11_active()) && *p == '~') {
         if (!strcmp(p, "~?")) teach_command(p);
         else echo("[R11] BUSY\r\n");
         return;
@@ -754,6 +756,10 @@ static void execute(char *line)
         stop_all();
         return;
     }
+    if (!strcmp(name, "mission") || !strcmp(name, "mis")) {
+        mission_report(millis());
+        return;
+    }
     if (teach_active()) {
         teach_stop("CONFLICT");
         return;
@@ -775,11 +781,12 @@ static void execute(char *line)
         }
         return;
     }
-    if (route11_active() && !strcmp(name, "pstop")) {
+    if ((mission_active() || route11_active()) && !strcmp(name, "pstop")) {
         stop_all();
         return;
     }
-    if (route11_active() && strcmp(name,"t") && strcmp(name,"pose") &&
+    if ((mission_active() || route11_active()) && strcmp(name,"t") &&
+        strcmp(name,"pose") &&
         strcmp(name,"?") && strcmp(name,"h")) {
         echo("[R11] BUSY\r\n");
         return;
