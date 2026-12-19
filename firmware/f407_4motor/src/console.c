@@ -110,7 +110,7 @@ static void help(char *args)
     echo(" prun/pstop 路径执行/停止 | dwell [ms] 默认停留\r\n");
     echo(" cal [kx ky kw] | prof [G path accel decel kp] | k <kp> <ki>\r\n");
     echo(" auto <0|1> | loop <0|1> | save/restore 配置\r\n");
-    echo(" J <1..3> <0..270> | J S/C/R/U/M/P/B 舵机控制与标定\r\n");
+    echo(" J <1..3> <0..180> | J S/C/R/U/M/P/B 舵机控制与标定\r\n");
     echo(" step [info|mark height_0.01mm|limit mA|move pulses [rpm=300]|stop|reset] X42S\r\n");
     echo(" qr [scan|plan] 任务码 | k230 [STOP|YOLO|TRA1..3] 视觉\r\n");
     echo(" r11 auto | r11 | r11? | r11 stop | S\r\n");
