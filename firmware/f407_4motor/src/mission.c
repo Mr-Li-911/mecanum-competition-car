@@ -170,6 +170,10 @@ static uint32_t zone_sequence_at;
 
 static uint8_t service_item;
 static uint8_t service_step;
+static uint8_t service_setup_step;
+static uint8_t boot_servo_step;
+static uint8_t start_servo_step;
+static uint8_t final_servo_step;
 static uint8_t current_slot;
 static uint8_t service_batch;
 static uint8_t route_cycle;
@@ -254,6 +258,35 @@ static void command_servo10(uint8_t index, int16_t angle10, uint32_t now)
 {
     servo_set_angle10(index, angle10);
     phase_at = now;
+}
+
+static bool service_servo_setup(uint32_t now, int16_t stage_angle)
+{
+    if (service_setup_step == 0U) {
+        command_servo(SERVO_STAGE, stage_angle, now);
+        service_setup_step = 1;
+        return false;
+    }
+    if (service_setup_step == 1U) {
+        if (!elapsed(now, phase_at, SERVO_SETTLE_MS)) return false;
+        command_servo(SERVO_GRIPPER, 110, now);
+        service_setup_step = 2;
+        return false;
+    }
+    if (service_setup_step == 2U) {
+        if (!elapsed(now, phase_at, SERVO_SETTLE_MS)) return false;
+        command_servo(SERVO_GIMBAL, 180, now);
+        service_setup_step = 3;
+        return false;
+    }
+    if (service_setup_step == 4U) {
+        if (!elapsed(now, phase_at, SERVO_SETTLE_MS)) return false;
+        service_setup_step = 0;
+        return false;
+    }
+    if (!elapsed(now, phase_at, SERVO_SETTLE_MS)) return false;
+    service_setup_step = 0;
+    return true;
 }
 
 static bool start_stepper_mm(int32_t millimetres, uint32_t now)
@@ -430,6 +463,7 @@ static void finish_reference_alignment(uint32_t now)
 {
     servo_set_angle(SERVO_GIMBAL, 180);
     phase_at = now;
+    service_setup_step = 4;
     camera_light_on = false;
     log_printf("[MISSION] aligned area=%u\r\n", (unsigned)area);
     if (area == AREA_RAW_1) {
@@ -707,9 +741,7 @@ static void raw_service_poll(uint32_t now, bool stationary)
     switch (service_step) {
     case 0:
         expected_color = item_color();
-        command_servo(SERVO_STAGE, (int16_t)(service_item * 90), now);
-        command_servo(SERVO_GIMBAL, 180, now);
-        command_servo(SERVO_GRIPPER, 110, now);
+        if (!service_servo_setup(now, (int16_t)(service_item * 90))) return;
         service_step = 1;
         return;
     case 1:
@@ -805,6 +837,7 @@ static void raw_service_poll(uint32_t now, bool stationary)
     case 10:
         if (!elapsed(now, phase_at, SERVO_SETTLE_MS)) return;
         if (++service_item < 3U) {
+            service_setup_step = 0;
             service_step = 0;
             return;
         }
@@ -825,9 +858,7 @@ static void process_place_poll(uint32_t now, bool stationary)
     const uint8_t target = process_target_slot();
     switch (service_step) {
     case 0: {
-        command_servo(SERVO_STAGE, (int16_t)(service_item * 90), now);
-        command_servo(SERVO_GIMBAL, 180, now);
-        command_servo(SERVO_GRIPPER, 110, now);
+        if (!service_servo_setup(now, (int16_t)(service_item * 90))) return;
         const bool already_there = begin_slot_move(target, now);
         service_step = already_there ? 2U : 1U;
         return;
@@ -904,8 +935,10 @@ static void process_place_poll(uint32_t now, bool stationary)
             command_servo(SERVO_STAGE, 0, now);
             process_stage = PROCESS_PICK;
             service_item = 0;
+            service_setup_step = 0;
             service_step = 0;
         } else {
+            service_setup_step = 0;
             service_step = 0;
         }
         return;
@@ -919,9 +952,7 @@ static void process_pick_poll(uint32_t now, bool stationary)
     const uint8_t target = process_target_slot();
     switch (service_step) {
     case 0: {
-        command_servo(SERVO_STAGE, (int16_t)(service_item * 90), now);
-        command_servo(SERVO_GIMBAL, 180, now);
-        command_servo(SERVO_GRIPPER, 110, now);
+        if (!service_servo_setup(now, (int16_t)(service_item * 90))) return;
         const bool already_there = begin_slot_move(target, now);
         service_step = already_there ? 2U : 1U;
         return;
@@ -998,6 +1029,7 @@ static void process_pick_poll(uint32_t now, bool stationary)
     case 11:
         if (!elapsed(now, phase_at, SERVO_SETTLE_MS)) return;
         if (++service_item < 3U) {
+            service_setup_step = 0;
             service_step = 0;
         } else {
             command_servo(SERVO_STAGE, 0, now);
@@ -1023,9 +1055,7 @@ static void store_service_poll(uint32_t now, bool stationary)
                             PROCESS_SLOT_DROP_MM - STACK_CLEARANCE_MM;
     switch (service_step) {
     case 0: {
-        command_servo(SERVO_STAGE, (int16_t)(service_item * 90), now);
-        command_servo(SERVO_GIMBAL, 180, now);
-        command_servo(SERVO_GRIPPER, 110, now);
+        if (!service_servo_setup(now, (int16_t)(service_item * 90))) return;
         const bool already_there = begin_slot_move(target, now);
         service_step = already_there ? 2U : 1U;
         return;
@@ -1107,6 +1137,7 @@ static void store_service_poll(uint32_t now, bool stationary)
     case 11:
         if (!stepper_wait_ok(now, "STORE_LIFT_FAULT")) return;
         if (++service_item < 3U) {
+            service_setup_step = 0;
             service_step = 0;
         } else {
             command_servo(SERVO_STAGE, 0, now);
@@ -1299,6 +1330,7 @@ static void restart_initial_pose(uint32_t now, bool for_pending_start)
 {
     log_printf("[MISSION] restarting initial pose\r\n");
     boot_restart_for_start = for_pending_start;
+    start_servo_step = 0;
     servo_set_angle(SERVO_GIMBAL, 180);
     set_phase(PHASE_START_GIMBAL_WAIT, now);
 }
@@ -1309,6 +1341,7 @@ static void start_button_cycle(uint32_t now)
     button_released_at = 0;
     qr_reset_count = 0;
     boot_stepper_attempts = 0;
+    start_servo_step = 0;
     boot_restart_for_start = false;
     competition_cancel();
     servo_set_angle(SERVO_GIMBAL, 180);
@@ -1320,18 +1353,28 @@ static void poll_boot(uint32_t now)
 {
     switch (phase) {
     case PHASE_BOOT_SERVO:
+        boot_servo_step = 0;
         servo_set_angle(SERVO_GIMBAL, 30);
-        servo_set_angle(SERVO_STAGE, 0);
-        servo_set_angle(SERVO_GRIPPER, 110);
+        boot_servo_step = 1;
         set_phase(PHASE_BOOT_SERVO_WAIT, now);
         return;
     case PHASE_BOOT_SERVO_WAIT:
         if (!elapsed(now, phase_at, SERVO_SETTLE_MS)) return;
-        servo_release(SERVO_GIMBAL);
-        servo_release(SERVO_STAGE);
-        servo_release(SERVO_GRIPPER);
-        log_printf("[MISSION] power-on servo pose complete\r\n");
-        set_phase(PHASE_IDLE, now);
+        if (boot_servo_step == 1U) {
+            servo_set_angle(SERVO_GRIPPER, 110);
+            boot_servo_step = 2;
+            phase_at = now;
+        } else if (boot_servo_step == 2U) {
+            servo_set_angle(SERVO_STAGE, 0);
+            boot_servo_step = 3;
+            phase_at = now;
+        } else {
+            servo_release(SERVO_GIMBAL);
+            servo_release(SERVO_STAGE);
+            servo_release(SERVO_GRIPPER);
+            log_printf("[MISSION] power-on servo pose complete\r\n");
+            set_phase(PHASE_IDLE, now);
+        }
         return;
     case PHASE_BOOT_STEPPER:
         if (!stepper_ready()) {
@@ -1388,12 +1431,18 @@ static void poll_start(uint32_t now, bool stationary)
     case PHASE_START_GIMBAL_WAIT:
         if (!elapsed(now, phase_at, SERVO_SETTLE_MS)) return;
         servo_set_angle(SERVO_STAGE, 0);
-        servo_set_angle(SERVO_GRIPPER, 110);
+        start_servo_step = 1;
         set_phase(PHASE_START_OTHER_SERVO_WAIT, now);
         return;
     case PHASE_START_OTHER_SERVO_WAIT:
         if (!elapsed(now, phase_at, SERVO_SETTLE_MS)) return;
-        set_phase(PHASE_START_STEPPER, now);
+        if (start_servo_step == 1U) {
+            servo_set_angle(SERVO_GRIPPER, 110);
+            start_servo_step = 2;
+            phase_at = now;
+        } else {
+            set_phase(PHASE_START_STEPPER, now);
+        }
         return;
     case PHASE_START_STEPPER:
         if (!stepper_ready()) {
@@ -1524,17 +1573,30 @@ static void poll_final(uint32_t now)
             mission_abort("FINAL_HEIGHT", now);
             return;
         }
-        servo_set_angle(SERVO_GIMBAL, 30);
-        servo_set_angle(SERVO_STAGE, 0);
-        servo_set_angle(SERVO_GRIPPER, 110);
+        final_servo_step = 0;
         set_phase(PHASE_FINAL_SERVO, now);
         return;
     case PHASE_FINAL_SERVO:
-        if (!elapsed(now, phase_at, SERVO_SETTLE_MS)) return;
-        servo_release(SERVO_GIMBAL);
-        servo_release(SERVO_STAGE);
-        servo_release(SERVO_GRIPPER);
-        set_phase(PHASE_FINAL_RELEASE, now);
+        if (final_servo_step == 0U) {
+            servo_set_angle(SERVO_GIMBAL, 30);
+            final_servo_step = 1;
+            phase_at = now;
+        } else if (!elapsed(now, phase_at, SERVO_SETTLE_MS)) {
+            return;
+        } else if (final_servo_step == 1U) {
+            servo_set_angle(SERVO_STAGE, 0);
+            final_servo_step = 2;
+            phase_at = now;
+        } else if (final_servo_step == 2U) {
+            servo_set_angle(SERVO_GRIPPER, 110);
+            final_servo_step = 3;
+            phase_at = now;
+        } else {
+            servo_release(SERVO_GIMBAL);
+            servo_release(SERVO_STAGE);
+            servo_release(SERVO_GRIPPER);
+            set_phase(PHASE_FINAL_RELEASE, now);
+        }
         return;
     case PHASE_FINAL_RELEASE:
         motion_stop();
@@ -1565,6 +1627,10 @@ void mission_init(uint32_t now)
     qr_started = 0;
     service_item = 0;
     service_step = 0;
+    service_setup_step = 0;
+    boot_servo_step = 0;
+    start_servo_step = 0;
+    final_servo_step = 0;
     current_slot = 2;
     service_batch = 0;
     route_cycle = 0;

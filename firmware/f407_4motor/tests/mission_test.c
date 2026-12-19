@@ -173,6 +173,7 @@ static void reset_fixture(void)
     button_released_at = 0;
     service_item = 0;
     service_step = 0;
+    service_setup_step = 0;
     current_slot = 2;
     service_batch = 0;
     expected_color = 0;
@@ -258,6 +259,20 @@ static void test_raw_expected_color_is_loaded(void)
     raw_service_poll(0, true);
 
     assert(expected_color == 2);
+    assert(service_step == 0);
+    assert(service_setup_step == 1);
+    assert(fake_stage_angle == 0);
+    assert(fake_gripper_angle == -1);
+    assert(fake_gimbal_angle == -1);
+
+    raw_service_poll(SERVO_SETTLE_MS, true);
+    assert(fake_gripper_angle == 110);
+    assert(fake_gimbal_angle == -1);
+
+    raw_service_poll(SERVO_SETTLE_MS * 2U, true);
+    assert(fake_gimbal_angle == 180);
+
+    raw_service_poll(SERVO_SETTLE_MS * 3U, true);
     assert(service_step == 1);
 }
 
@@ -337,10 +352,18 @@ static void test_power_on_servo_pose(void)
 
     assert(phase == PHASE_BOOT_SERVO_WAIT);
     assert(fake_gimbal_angle == 30);
-    assert(fake_stage_angle == 0);
-    assert(fake_gripper_angle == 110);
+    assert(fake_stage_angle == -1);
+    assert(fake_gripper_angle == -1);
 
     mission_poll(SERVO_SETTLE_MS, true);
+    assert(fake_gimbal_angle == 30);
+    assert(fake_stage_angle == -1);
+    assert(fake_gripper_angle == 110);
+
+    mission_poll(SERVO_SETTLE_MS * 2U, true);
+    assert(fake_stage_angle == 0);
+
+    mission_poll(SERVO_SETTLE_MS * 3U, true);
     assert(phase == PHASE_IDLE);
 }
 
