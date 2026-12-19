@@ -30,6 +30,8 @@ static bool fake_stepper_ready;
 static bool fake_stepper_camera_ready;
 static int32_t fake_stepper_move;
 static int16_t fake_gimbal_angle;
+static int16_t fake_stage_angle;
+static int16_t fake_gripper_angle;
 static unsigned stepper_move_count;
 static k230_state_t fake_k230_state;
 static bool fake_k230_has_sample;
@@ -83,6 +85,8 @@ bool speed_ctrl_is_enabled(void) { return fake_speed_enabled; }
 void servo_set_angle(uint8_t idx, int16_t angle)
 {
     if (idx == SERVO_GIMBAL) fake_gimbal_angle = angle;
+    if (idx == SERVO_STAGE) fake_stage_angle = angle;
+    if (idx == SERVO_GRIPPER) fake_gripper_angle = angle;
 }
 void servo_set_angle10(uint8_t idx, int16_t angle10)
 {
@@ -183,6 +187,8 @@ static void reset_fixture(void)
     fake_stepper_camera_ready = true;
     fake_stepper_move = 0;
     fake_gimbal_angle = -1;
+    fake_stage_angle = -1;
+    fake_gripper_angle = -1;
     stepper_move_count = 0;
     fake_k230_state = K_IDLE;
     fake_k230_has_sample = false;
@@ -322,6 +328,22 @@ static void test_button_presses_gimbal_180_first(void)
     assert(fake_stepper_move == 0);
 }
 
+static void test_power_on_servo_pose(void)
+{
+    reset_fixture();
+
+    mission_init(0);
+    mission_poll(0, true);
+
+    assert(phase == PHASE_BOOT_SERVO_WAIT);
+    assert(fake_gimbal_angle == 30);
+    assert(fake_stage_angle == 0);
+    assert(fake_gripper_angle == 110);
+
+    mission_poll(SERVO_SETTLE_MS, true);
+    assert(phase == PHASE_IDLE);
+}
+
 static void test_start_delay_and_route_launch(void)
 {
     reset_fixture();
@@ -408,6 +430,7 @@ int main(void)
     test_stepper_up_directions();
     test_boot_button_is_ignored();
     test_button_presses_gimbal_180_first();
+    test_power_on_servo_pose();
     test_start_delay_and_route_launch();
     test_route_service_map();
     test_stepper_fault_stops_service();

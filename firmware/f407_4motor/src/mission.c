@@ -1320,7 +1320,7 @@ static void poll_boot(uint32_t now)
 {
     switch (phase) {
     case PHASE_BOOT_SERVO:
-        servo_set_angle(SERVO_GIMBAL, 21);
+        servo_set_angle(SERVO_GIMBAL, 30);
         servo_set_angle(SERVO_STAGE, 0);
         servo_set_angle(SERVO_GRIPPER, 110);
         set_phase(PHASE_BOOT_SERVO_WAIT, now);
@@ -1330,7 +1330,8 @@ static void poll_boot(uint32_t now)
         servo_release(SERVO_GIMBAL);
         servo_release(SERVO_STAGE);
         servo_release(SERVO_GRIPPER);
-        set_phase(PHASE_BOOT_STEPPER, now);
+        log_printf("[MISSION] power-on servo pose complete\r\n");
+        set_phase(PHASE_IDLE, now);
         return;
     case PHASE_BOOT_STEPPER:
         if (!stepper_ready()) {
@@ -1549,7 +1550,7 @@ static void poll_final(uint32_t now)
 
 void mission_init(uint32_t now)
 {
-    phase = PHASE_IDLE;
+    phase = PHASE_BOOT_SERVO;
     area = AREA_NONE;
     service_kind = SERVICE_NONE;
     process_stage = PROCESS_PLACE;
@@ -1586,11 +1587,8 @@ void mission_init(uint32_t now)
     final_stepper_started = false;
     fault_reason = "NONE";
     task = (task_code_t){0};
-    servo_release(SERVO_GIMBAL);
-    servo_release(SERVO_STAGE);
-    servo_release(SERVO_GRIPPER);
     esp_reset_init();
-    log_printf("[MISSION] idle; press PE2 to start initialization\r\n");
+    log_printf("[MISSION] power-on servo pose pending\r\n");
 }
 
 void mission_poll(uint32_t now, bool stationary)
