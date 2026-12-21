@@ -4,7 +4,7 @@
  * Channel mapping:
  *   1 = gimbal servo    PE5 / TIM9_CH1, PE2 start target 180 degrees
  *   2 = stage servo     PB9 / TIM11_CH1
- *   3 = gripper servo   PE6 / TIM9_CH2
+ *   3 = gripper servo   PB14 / TIM12_CH1
  *
  * All outputs use a 50 Hz PWM frame with a 1 us timer tick.  These pins are
  * not used by the existing motor, encoder, USART or BLE wiring.

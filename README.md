@@ -130,7 +130,7 @@ python firmware/f407_4motor/build.py --skip-qr
 - 控制台/ESP32 桥：USART1 `PA9=TX, PA10=RX, 115200`。
 - K230：USART3 `PD8=TX, PD9=RX, 115200`。
 - X42S：UART4 `PC10=TX, PC11=RX, 115200`，模块自动收发，无 DE 控制。
-- IMU：软件 I²C `PB10=SCL, PB11=SDA`；舵机 `PE5/PB9/PE6`。
+- IMU：软件 I²C `PB10=SCL, PB11=SDA`；舵机 `PE5/PB9/PB14`。
 - 参数在 Flash 扇区 11 `0x080E0000`。`config.h` 的旧前缀、舵机块和尾部 48 字节 IMU 标定块布局不变，已有的标定、舵机限幅、路径与参数可继续读取。
 
 实车首次使用或安装变化后按 `~0 → ~1 → ~2` 标定。`G/T/goto/prun` 需要姿态有效且车已停稳；RoutePad 手动测线的 400 ms 失联保护和松手制动始终生效。断电、载物、升降动作和带载测试按现场规程执行。
