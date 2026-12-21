@@ -529,23 +529,34 @@ static void test_raw_training_down_then_red_grabs_to_12_5(void)
     assert(camera_light_on);
     assert(k230_request_count == 1);
 
+    fake_k230_state = K_FAULT;
+    fake_k230_has_sample = false;
+    raw_training_service_poll(SERVO_SETTLE_MS + 2U, true);
+    assert(service_step == 5);
+    assert(k230_request_count == 2);
+
+    fake_k230_state = K_IDLE;
+    raw_training_service_poll(SERVO_SETTLE_MS + 3U, true);
+    assert(service_step == 3);
+    assert(k230_request_count == 3);
+
     fake_k230_state = K_TRACK;
     fake_k230_has_sample = true;
     fake_k230_sample = (k230_sample_t){
         .dx10 = 0, .dy10 = 0, .color = 1, .moving = false,
         .coarse = false, .grab_ready = true
     };
-    raw_training_service_poll(SERVO_SETTLE_MS + 2U, true);
+    raw_training_service_poll(SERVO_SETTLE_MS + 4U, true);
 
     assert(service_step == 4);
     assert(fake_gripper_angle10 == 125);
     assert(fake_gripper_angle == 13);
     assert(!camera_light_on);
 
-    raw_training_service_poll(SERVO_SETTLE_MS * 2U + 2U, true);
+    raw_training_service_poll(SERVO_SETTLE_MS * 2U + 4U, true);
     assert(phase == PHASE_DONE);
     assert(!start_requested);
-    assert(k230_request_count == 2);
+    assert(k230_request_count == 4);
 }
 #endif
 

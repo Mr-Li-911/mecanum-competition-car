@@ -206,6 +206,7 @@ static uint8_t vision_step;
 static uint8_t vision_moves;
 static uint8_t raw_approach_color;
 static uint8_t raw_approach_step;
+static uint8_t raw_color_retries;
 static uint8_t coarse_reversals;
 static uint8_t coarse_recoveries;
 static uint8_t qr_reset_count;
@@ -415,6 +416,7 @@ static void start_reference_alignment(mission_area_t next_area, uint32_t now)
     vision_moves = 0;
     raw_approach_color = 0;
     raw_approach_step = 0;
+    raw_color_retries = 0;
     raw_color_anchor_dx10 = 0;
     raw_color_anchor_dy10 = 0;
     raw_color_stable_at = 0;
@@ -1151,6 +1153,19 @@ static void raw_training_service_poll(uint32_t now, bool stationary)
             mission_abort("RAW_COLOR_TIMEOUT", now);
             return;
         }
+        if (k230_state() == K_FAULT) {
+            if (++raw_color_retries > 3U) {
+                mission_abort("RAW_COLOR_LINK", now);
+                return;
+            }
+            if (!k230_request("STOP")) {
+                mission_abort("RAW_COLOR_BUSY", now);
+                return;
+            }
+            phase_at = now;
+            service_step = 5;
+            return;
+        }
         if (k230_state() == K_WAIT_TRA) return;
         if (!k230_latest(&sample)) {
             if (elapsed(now, vision_request_at, 500U)) {
@@ -1187,6 +1202,26 @@ static void raw_training_service_poll(uint32_t now, bool stationary)
         camera_light_on = false;
         command_servo10(SERVO_GRIPPER, 125, now);
         service_step = 4;
+        return;
+    case 5:
+        if (k230_state() == K_FAULT) {
+            mission_abort("RAW_COLOR_LINK", now);
+            return;
+        }
+        if (k230_state() != K_IDLE) {
+            if (elapsed(now, phase_at, 5000U)) {
+                mission_abort("RAW_COLOR_RESET", now);
+            }
+            return;
+        }
+        vision_anchor_valid = false;
+        vision_request_at = now;
+        camera_light_on = true;
+        if (!k230_request("TRA1")) {
+            mission_abort("RAW_COLOR_BUSY", now);
+            return;
+        }
+        service_step = 3;
         return;
     case 4:
         if (!elapsed(now, phase_at, SERVO_SETTLE_MS)) return;
