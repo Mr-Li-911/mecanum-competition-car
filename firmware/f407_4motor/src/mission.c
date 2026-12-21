@@ -90,6 +90,7 @@ enum {
     CENTER_TOL_MM = 5,
     CENTER_MAX_MM = 220,
     RAW_APPROACH_STEP_MM = 20,
+    RAW_APPROACH_MAX_MOVES = 6,
     RAW_COLOR_STABLE_MS = 1000,
     RAW_COLOR_STABLE_TOL_D10 = 30,
     COARSE_MAX_SCANS = 6,
@@ -463,6 +464,7 @@ static int32_t rounded_mm(int32_t tenths_mm)
                           : (tenths_mm - 5) / 10;
 }
 
+#if !RAW_PICK_TRAINING
 static bool task_code_ready(void)
 {
     for (uint8_t batch = 0; batch < 2U; batch++) {
@@ -477,6 +479,7 @@ static bool task_code_ready(void)
     }
     return true;
 }
+#endif
 
 static void request_reference_again(uint32_t now)
 {
@@ -485,6 +488,39 @@ static void request_reference_again(uint32_t now)
         return;
     }
     vision_request_at = now;
+}
+
+static void start_raw_approach(uint32_t now, int32_t forward, int32_t left)
+{
+    if (abs(forward) > CENTER_MAX_MM || abs(left) > CENTER_MAX_MM) {
+        mission_abort("RAW_APPROACH_RANGE", now);
+        return;
+    }
+    const bool forward_axis = abs(forward) >= abs(left);
+    const int32_t error = forward_axis ? forward : left;
+    if (error == 0) {
+        raw_color_stable_at = now;
+        request_reference_again(now);
+        return;
+    }
+    if (vision_moves >= RAW_APPROACH_MAX_MOVES) {
+        mission_abort("RAW_APPROACH_LIMIT", now);
+        return;
+    }
+    const int32_t magnitude = abs(error) > RAW_APPROACH_STEP_MM ?
+                              RAW_APPROACH_STEP_MM : abs(error);
+    const int32_t distance = error > 0 ? magnitude : -magnitude;
+    ++vision_moves;
+    log_printf("[MISSION] raw color=%u stable, forward=%ld left=%ld move=%ld\r\n",
+               (unsigned)raw_approach_color, (long)forward, (long)left,
+               (long)distance);
+    center_second_pending = false;
+    motion_center_move(forward_axis ? distance : 0,
+                       forward_axis ? 0 : distance,
+                       planned_heading_deg);
+    target_distance_mm = distance;
+    raw_approach_step = 2;
+    vision_step = 2;
 }
 
 static void restart_reference_measurement(uint32_t now, const char *why)
@@ -520,6 +556,7 @@ static void finish_reference_alignment(uint32_t now)
     camera_light_on = false;
     log_printf("[MISSION] aligned area=%u\r\n", (unsigned)area);
     if (area == AREA_RAW_1) {
+#if !RAW_PICK_TRAINING
         if (!task_code_ready()) {
             task_code_t preloaded;
             if (!competition_get_task(&preloaded)) {
@@ -532,6 +569,7 @@ static void finish_reference_alignment(uint32_t now)
                 return;
             }
         }
+#endif
         service_kind = SERVICE_RAW;
         service_batch = 0;
     } else if (area == AREA_RAW_2) {
@@ -714,31 +752,7 @@ static void poll_reference_alignment(uint32_t now, bool stationary)
                 log_printf("[MISSION] raw initial circle complete color=%u, skip approach\r\n",
                            (unsigned)raw_approach_color);
             } else {
-                if (abs(forward) > CENTER_MAX_MM || abs(left) > CENTER_MAX_MM) {
-                    mission_abort("RAW_APPROACH_RANGE", now);
-                    return;
-                }
-                const bool forward_axis = abs(forward) >= abs(left);
-                const int32_t error = forward_axis ? forward : left;
-                if (error == 0) {
-                    raw_color_stable_at = now;
-                    request_reference_again(now);
-                    return;
-                }
-                const int32_t magnitude = abs(error) > RAW_APPROACH_STEP_MM ?
-                                          RAW_APPROACH_STEP_MM : abs(error);
-                const int32_t distance = error > 0 ? magnitude : -magnitude;
-                ++vision_moves;
-                log_printf("[MISSION] raw color=%u stable, forward=%ld left=%ld move=%ld\r\n",
-                           (unsigned)raw_approach_color, (long)forward, (long)left,
-                           (long)distance);
-                center_second_pending = false;
-                motion_center_move(forward_axis ? distance : 0,
-                                   forward_axis ? 0 : distance,
-                                   planned_heading_deg);
-                target_distance_mm = distance;
-                raw_approach_step = 2;
-                vision_step = 2;
+                start_raw_approach(now, forward, left);
                 return;
             }
         }
@@ -777,7 +791,7 @@ static void poll_reference_alignment(uint32_t now, bool stationary)
                 return;
             }
             if (sample.coarse) {
-                request_reference_again(now);
+                start_raw_approach(now, forward, left);
                 return;
             }
             raw_approach_step = 4;
@@ -969,6 +983,7 @@ static bool begin_slot_move(uint8_t target, uint32_t now)
     return false;
 }
 
+#if !RAW_PICK_TRAINING
 static void raw_service_poll(uint32_t now, bool stationary)
 {
     (void)stationary;
@@ -1097,6 +1112,94 @@ static void raw_service_poll(uint32_t now, bool stationary)
         mission_abort("RAW_STATE", now);
     }
 }
+#endif
+
+#if RAW_PICK_TRAINING
+static void raw_training_service_poll(uint32_t now, bool stationary)
+{
+    (void)stationary;
+    k230_sample_t sample;
+
+    switch (service_step) {
+    case 0:
+        expected_color = 1;
+        if (!service_servo_setup(now, 0)) return;
+        service_step = 1;
+        return;
+    case 1:
+        if (!elapsed(now, phase_at, SERVO_SETTLE_MS)) return;
+        if (!start_stepper_mm(RAW_DOWN_MM, now)) {
+            mission_abort("RAW_DOWN", now);
+            return;
+        }
+        service_step = 2;
+        return;
+    case 2:
+        if (!stepper_wait_ok(now, "RAW_DOWN_FAULT")) return;
+        vision_anchor_valid = false;
+        vision_started = now;
+        vision_request_at = now;
+        camera_light_on = true;
+        if (!k230_request("TRA1")) {
+            mission_abort("RAW_COLOR_BUSY", now);
+            return;
+        }
+        service_step = 3;
+        return;
+    case 3:
+        if (elapsed(now, vision_started, VISION_TIMEOUT_MS)) {
+            mission_abort("RAW_COLOR_TIMEOUT", now);
+            return;
+        }
+        if (k230_state() == K_WAIT_TRA) return;
+        if (!k230_latest(&sample)) {
+            if (elapsed(now, vision_request_at, 500U)) {
+                (void)k230_request("TRA1");
+                vision_request_at = now;
+            }
+            return;
+        }
+        if (sample.color == 1U && sample.grab_ready) {
+            camera_light_on = false;
+            command_servo10(SERVO_GRIPPER, 125, now);
+            service_step = 4;
+            return;
+        }
+        if (sample.color != 1U || sample.moving) {
+            vision_anchor_valid = false;
+            return;
+        }
+        if (!vision_anchor_valid) {
+            vision_anchor_dx10 = sample.dx10;
+            vision_anchor_dy10 = sample.dy10;
+            vision_anchor_valid = true;
+            color_stable_at = now;
+            return;
+        }
+        if (abs(sample.dx10 - vision_anchor_dx10) > 30 ||
+            abs(sample.dy10 - vision_anchor_dy10) > 30) {
+            vision_anchor_dx10 = sample.dx10;
+            vision_anchor_dy10 = sample.dy10;
+            color_stable_at = now;
+            return;
+        }
+        if (!elapsed(now, color_stable_at, COLOR_STABLE_MS)) return;
+        camera_light_on = false;
+        command_servo10(SERVO_GRIPPER, 125, now);
+        service_step = 4;
+        return;
+    case 4:
+        if (!elapsed(now, phase_at, SERVO_SETTLE_MS)) return;
+        (void)k230_request("STOP");
+        start_requested = false;
+        log_printf("[MISSION] raw training red grab complete\r\n");
+        set_phase(PHASE_DONE, now);
+        return;
+    default:
+        mission_abort("RAW_TRAINING_STATE", now);
+    }
+}
+#endif
 
 static void process_place_poll(uint32_t now, bool stationary)
 {
@@ -1401,7 +1504,11 @@ static void service_poll(uint32_t now, bool stationary)
         mission_abort("SERVICE_TIMEOUT", now);
         return;
     }
+#if RAW_PICK_TRAINING
+    if (service_kind == SERVICE_RAW) raw_training_service_poll(now, stationary);
+#else
     if (service_kind == SERVICE_RAW) raw_service_poll(now, stationary);
+#endif
     else if (service_kind == SERVICE_PROCESS) process_service_poll(now, stationary);
     else if (service_kind == SERVICE_STORE) store_service_poll(now, stationary);
     else mission_abort("SERVICE_KIND", now);
