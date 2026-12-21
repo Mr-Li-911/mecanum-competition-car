@@ -1791,11 +1791,7 @@ static void poll_start(uint32_t now, bool stationary)
             }
             return;
         }
-#if RAW_PICK_TRAINING
         if (!stepper_prepare_camera_from_saved()) {
-#else
-        if (!stepper_prepare_camera()) {
-#endif
             if (elapsed(now, phase_at, 1000U)) phase_at = now;
             return;
         }
