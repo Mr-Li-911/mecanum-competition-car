@@ -15,8 +15,8 @@ typedef struct {
 } uart_ring_t;
 
 static uart_ring_t rings[UART_ID_COUNT];
-static USART_TypeDef *const bases[UART_ID_COUNT] = {USART1, UART4, USART3};
-static const IRQn_Type irqs[UART_ID_COUNT] = {USART1_IRQn, UART4_IRQn, USART3_IRQn};
+static USART_TypeDef *const bases[UART_ID_COUNT] = {USART1, UART4, USART3, USART2};
+static const IRQn_Type irqs[UART_ID_COUNT] = {USART1_IRQn, UART4_IRQn, USART3_IRQn, USART2_IRQn};
 
 static void gpio_init(uart_id_t id)
 {
@@ -40,6 +40,17 @@ static void gpio_init(uart_id_t id)
         GPIOC->PUPDR = (GPIOC->PUPDR & ~((3UL << 20U) | (3UL << 22U))) | (1UL << 22U);
         GPIOC->AFR[1] = (GPIOC->AFR[1] & ~((0xFUL << 8U) | (0xFUL << 12U))) |
                         (8UL << 8U) | (8UL << 12U);
+    } else if (id == UART_ID_USART2) {
+        /* PD5=TX / PD6=RX, AF7. Scan engine ADL615H. */
+        RCC->AHB1ENR |= RCC_AHB1ENR_GPIODEN;
+        GPIOD->AFR[0] = (GPIOD->AFR[0] & ~((0xFUL << 20U) | (0xFUL << 24U))) |
+                        (7UL << 20U) | (7UL << 24U);
+        GPIOD->OTYPER &= ~((1UL << 5U) | (1UL << 6U));
+        GPIOD->OSPEEDR = (GPIOD->OSPEEDR & ~((3UL << 10U) | (3UL << 12U))) |
+                         (2UL << 10U) | (2UL << 12U);
+        GPIOD->PUPDR = (GPIOD->PUPDR & ~((3UL << 10U) | (3UL << 12U))) | (1UL << 12U);
+        GPIOD->MODER = (GPIOD->MODER & ~((3UL << 10U) | (3UL << 12U))) |
+                       (2UL << 10U) | (2UL << 12U);
     } else if (id == UART_ID_USART3) {
         /* PD8/PD9 use AF7. PB10/PB11 belong to the IMU bus. */
         RCC->AHB1ENR |= RCC_AHB1ENR_GPIODEN;
@@ -79,6 +90,7 @@ static void irq_common(uart_id_t id)
 void USART1_IRQHandler(void) { irq_common(UART_ID_USART1); }
 void UART4_IRQHandler(void) { irq_common(UART_ID_UART4); }
 void USART3_IRQHandler(void) { irq_common(UART_ID_USART3); }
+void USART2_IRQHandler(void) { irq_common(UART_ID_USART2); }
 
 void uart_init(uart_id_t id, uint32_t baud)
 {
@@ -93,7 +105,9 @@ void uart_init(uart_id_t id, uint32_t baud)
         RCC->APB2ENR |= RCC_APB2ENR_USART1EN;
         pclk = clock_apb2_hz();
     } else {
-        RCC->APB1ENR |= id == UART_ID_UART4 ? RCC_APB1ENR_UART4EN : RCC_APB1ENR_USART3EN;
+        if (id == UART_ID_UART4) RCC->APB1ENR |= RCC_APB1ENR_UART4EN;
+        else if (id == UART_ID_USART2) RCC->APB1ENR |= RCC_APB1ENR_USART2EN;
+        else RCC->APB1ENR |= RCC_APB1ENR_USART3EN;
         pclk = clock_apb1_hz();
     }
 

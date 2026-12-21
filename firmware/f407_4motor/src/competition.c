@@ -1,6 +1,8 @@
 #include "competition.h"
 #include "clock.h"
 #include "log.h"
+#include "uart.h"
+#include <stdio.h>
 #include <string.h>
 
 static char code[TASK_LENGTH+1];
@@ -8,13 +10,8 @@ static task_code_t task;
 static bool waiting;
 static uint32_t ticket, started, last_sent;
 
-enum { SCAN_TIMEOUT_MS = 10000, SCAN_RETRY_MS = 2000 };
-
-static void send_scan_request(void)
-{
-    log_printf("\r\n@SCAN %08lX\r\n",(unsigned long)ticket);
-    last_sent=millis();
-}
+/* ADL615H: 30 s window, triggered by TRIG, no active request. */
+enum { SCAN_TIMEOUT_MS = 30000U, SCAN_RETRY_MS = 2000U };
 
 bool competition_action(const task_code_t *plan, unsigned index, action_t *out)
 {
@@ -42,7 +39,6 @@ bool competition_scan_pending(void)
         waiting=false;
         return false;
     }
-    if (now-last_sent>=SCAN_RETRY_MS) send_scan_request();
     return waiting;
 }
 
@@ -51,9 +47,10 @@ bool competition_scan(void)
     if (competition_scan_pending()) return false;
     code[0]=0;
     waiting=true;
-    started=last_sent=millis();
+    started=millis();
     ticket+=started+1;
-    send_scan_request();
+    /* Drop stale bytes before opening the window. */
+    uart_rx_clear(SCAN_UART);
     return true;
 }
 
@@ -72,12 +69,14 @@ bool competition_get_task(task_code_t *out)
 
 void competition_receive(const char *line)
 {
-    if (!competition_scan_pending() || !scan_reply_parse(line,ticket,&task)) {
-        log_printf("[QR] REJECT\r\n");
-        return;
-    }
+    if (!competition_scan_pending() || line == NULL) return;
+    const size_t n = strlen(line);
+    if (n != TASK_LENGTH) return;
+    task_code_t parsed;
+    if (!task_parse(line, n, &parsed)) return;
+    task = parsed;
     waiting=false;
-    memcpy(code,line+13,TASK_LENGTH);
+    memcpy(code,line,TASK_LENGTH);
     code[TASK_LENGTH]=0;
     competition_report();
 }
