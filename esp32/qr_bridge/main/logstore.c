@@ -10,10 +10,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
-/* 0x300000 sits above the 1.5 MB factory partition (ends at 0x187000) and is
- * not referenced by the partition table, so the application image can never
- * reach it. One megabyte holds roughly 40k log lines. */
-#define LOG_BASE   0x300000U
+/* The active partition table can use up to 0x620000 for the factory app.
+ * Keep the one-megabyte log ring outside every application partition. */
+#define LOG_BASE   0x700000U
 #define LOG_SIZE   0x100000U
 #define SECTOR     4096U
 #define MAGIC      0x474F4C52U /* "RLOG" */

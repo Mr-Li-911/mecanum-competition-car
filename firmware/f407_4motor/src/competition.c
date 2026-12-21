@@ -8,7 +8,7 @@ static task_code_t task;
 static bool waiting;
 static uint32_t ticket, started, last_sent;
 
-enum { SCAN_TIMEOUT_MS = 20000, SCAN_RETRY_MS = 2000 };
+enum { SCAN_TIMEOUT_MS = 10000, SCAN_RETRY_MS = 2000 };
 
 static void send_scan_request(void)
 {

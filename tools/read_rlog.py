@@ -1,8 +1,8 @@
 """Parse the ESP32 route log dumped from flash.
 
-Dump it first (1 MB at 0x300000):
+Dump it first (1 MB at 0x700000):
 
-    esptool --chip esp32s3 -p COM19 read_flash 0x300000 0x100000 rlog.bin
+    esptool --chip esp32s3 -p COM19 read_flash 0x700000 0x100000 rlog.bin
     python tools/read_rlog.py rlog.bin
 
 Records are 4-byte magic 'RLOG', u16 length, u16 CRC16-CCITT, then the text

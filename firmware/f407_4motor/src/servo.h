@@ -2,7 +2,7 @@
  * servo.h -- three independent hobby-servo outputs
  *
  * Channel mapping:
- *   1 = gimbal servo    PE5 / TIM9_CH1, boot target 0 degrees
+ *   1 = gimbal servo    PE5 / TIM9_CH1, PE2 start target 180 degrees
  *   2 = stage servo     PB9 / TIM11_CH1
  *   3 = gripper servo   PE6 / TIM9_CH2
  *

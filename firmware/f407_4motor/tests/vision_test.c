@@ -137,6 +137,8 @@ static void test_camera(void)
     assert(!k230_latest(&s));
     feed("5 8.0 STOP\r\nINFO conf=0.89 cx=160 cy=160 w=175 h=90\n");
     assert(k230_latest(&s) && s.dx10==-125 && s.dy10==80 && s.color==2);
+    feed("COLOR 2 MOVE 1 2 GRAB\n");
+    assert(k230_latest(&s) && s.grab_ready && !s.moving);
     tick+=301;
     assert(!k230_latest(&s));
     input="COLOR 2 MOVE 0 0 STOP\n";

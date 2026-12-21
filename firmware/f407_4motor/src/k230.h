@@ -11,6 +11,7 @@ typedef struct {
     uint8_t color;      /* 1 = red, 2 = blue, 3 = green */
     bool moving;
     bool coarse;        /* Partial color blob, direction cue only */
+    bool grab_ready;    /* Target fills enough of the frame to grab now */
 } k230_sample_t;
 void k230_init(void);
 void k230_poll(void);

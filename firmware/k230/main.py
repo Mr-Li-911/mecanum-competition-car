@@ -77,6 +77,7 @@ BLOB_AREA_MIN = 3000
 STILL_TOL_PX = 3
 STILL_FRAMES = 5
 LOST_FRAMES = 3
+GRAB_FILL_PERCENT = 60
 
 # LAB 阈值：索引 0=红 1=绿 2=蓝
 THRESHOLDS = [
@@ -344,13 +345,16 @@ def run_tra(color_code):
         x, y, w, h = best[0], best[1], best[2], best[3]
         cx, cy = best[5], best[6]
 
-        if last_cx >= 0:
+        grab_fill = w * h * 100 >= img.width() * img.height() * GRAB_FILL_PERCENT
+        if grab_fill:
+            still = STILL_FRAMES
+        elif last_cx >= 0:
             if abs(cx - last_cx) <= STILL_TOL_PX and abs(cy - last_cy) <= STILL_TOL_PX:
                 still += 1
             else:
                 still = 0
         last_cx, last_cy = cx, cy
-        tag = "STOP" if still >= STILL_FRAMES else "MOVING"
+        tag = "GRAB" if grab_fill else ("STOP" if still >= STILL_FRAMES else "MOVING")
 
         dx_mm = (cx - TRA_CX) * TRA_PX2MM_X
         dy_mm = (cy - TRA_CY) * TRA_PX2MM_Y

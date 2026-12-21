@@ -199,16 +199,19 @@ static bool accept_observation(const char *p)
     }
     int32_t dx,dy;
     if (!distance(&p,&dx) || *p++!=' ' || !distance(&p,&dy)) return false;
-    bool moving=false;
+    bool moving=false, grab=false;
     if (tracking) {
-        moving=!strcmp(p," MOVING");
-        if (!moving && strcmp(p," STOP")) return false;
+        if (!strcmp(p," MOVING")) moving=true;
+        else if (!strcmp(p," STOP")) {}
+        else if (!strcmp(p," GRAB")) grab=true;
+        else return false;
     } else if (*p) return false;
     state=tracking?K_TRACK:K_IDLE;
-    result=tracking?(moving?"MOVING":"COLOR_STOP"):(coarse?"COARSE":"CENTER");
+    result=tracking?(grab?"GRAB":(moving?"MOVING":"COLOR_STOP")):(coarse?"COARSE":"CENTER");
     since=millis();
     sample=(k230_sample_t){.dx10=dx,.dy10=dy,.stamp=uart_rx_last_tick(PORT),.serial=sample.serial+1,
-                            .color=sample_color,.moving=moving,.coarse=coarse};
+                            .color=sample_color,.moving=moving,.coarse=coarse,
+                            .grab_ready=grab};
     has_sample=true;
     return true;
 }

@@ -19,6 +19,14 @@
 #include "stepper.h"
 #include "task_code.h"
 
+#ifndef QR_SCAN_ENABLED
+#define QR_SCAN_ENABLED 1
+#endif
+
+#ifndef QR_FIXED_TASK_CODE
+#define QR_FIXED_TASK_CODE "123+132+231+321"
+#endif
+
 typedef enum { FORWARD, BACK, LEFT, RIGHT, TURN_LEFT, TURN_RIGHT } route_action_t;
 typedef struct { route_action_t zone1, zone2; int16_t amount1, amount2; } route_leg_t;
 
@@ -30,8 +38,8 @@ typedef struct { route_action_t zone1, zone2; int16_t amount1, amount2; } route_
 static const route_leg_t route[] = {
     {LEFT, LEFT, 150, 150},
     {BACK, FORWARD, 1040, 1040},
-    {FORWARD, FORWARD, 950, 800},
-    {LEFT, LEFT, 900, 900},
+    {FORWARD, FORWARD, 920, 920},
+    {LEFT, LEFT, 850, 850},
     {TURN_LEFT, TURN_LEFT, 90, 90},
     {TURN_RIGHT, TURN_RIGHT, 180, 180},
     {RIGHT, RIGHT, 1680, 1740},
@@ -63,6 +71,11 @@ enum {
     ESP_RESET_LOW_MS = 120,
     ESP_BOOT_MS = 1200,
     SERVO_SETTLE_MS = 800,
+    BOOT_SERVO_SETTLE_MS = 500,
+    START_GIMBAL_SETTLE_MS = 500,
+    START_GIMBAL_DEG = 180,
+    BOOT_STAGE_DEG = 0,
+    BOOT_GRIPPER_DEG = 110,
     STEPPER_TIMEOUT_MS = 60000,
     SLOT_MOVE_TIMEOUT_MS = 15000,
     COLOR_STABLE_MS = 1000,
@@ -72,8 +85,15 @@ enum {
     SLOT_PITCH_MM = 150,
     CENTER_TOL_MM = 5,
     CENTER_MAX_MM = 220,
-    COARSE_STEP_MM = 10,
-    RAW_DOWN_MM = 10,
+    RAW_APPROACH_STEP_MM = 20,
+    RAW_COLOR_STABLE_MS = 1000,
+    RAW_COLOR_STABLE_TOL_D10 = 30,
+    COARSE_MAX_SCANS = 6,
+    COARSE_REACQUIRE_MS = 350,
+    COARSE_REVERSAL_LIMIT = 2,
+    COARSE_REVERSAL_WINDOW_MS = 6000,
+    COARSE_RECOVERY_LIMIT = 3,
+    RAW_DOWN_MM = 50,
     RAW_LIFT_2_MM = 2,
     RAW_LIFT_8_MM = 8,
     CAMERA_GRIP_DOWN_MM = 10,
@@ -97,10 +117,7 @@ static const int32_t store_offset_y10 = 0;
 typedef enum {
     PHASE_BOOT_SERVO,
     PHASE_BOOT_SERVO_WAIT,
-    PHASE_BOOT_STEPPER,
-    PHASE_BOOT_STEPPER_WAIT,
     PHASE_IDLE,
-    PHASE_START_OTHER_SERVO_WAIT,
     PHASE_START_STEPPER,
     PHASE_START_STEPPER_WAIT,
     PHASE_START_GIMBAL_WAIT,
@@ -119,7 +136,7 @@ typedef enum {
     PHASE_SERVICE_VISION,
     PHASE_FINAL_STEPPER,
     PHASE_FINAL_SERVO,
-    PHASE_FINAL_RELEASE,
+    PHASE_FINAL_HOLD,
     PHASE_DONE,
     PHASE_FAULT
 } mission_phase_t;
@@ -172,7 +189,6 @@ static uint8_t service_item;
 static uint8_t service_step;
 static uint8_t service_setup_step;
 static uint8_t boot_servo_step;
-static uint8_t start_servo_step;
 static uint8_t final_servo_step;
 static uint8_t current_slot;
 static uint8_t service_batch;
@@ -183,12 +199,20 @@ static uint8_t start_zone;
 static uint8_t expected_color;
 static uint8_t vision_step;
 static uint8_t vision_moves;
+static uint8_t raw_approach_color;
+static uint8_t raw_approach_step;
+static uint8_t coarse_reversals;
+static uint8_t coarse_recoveries;
 static uint8_t qr_reset_count;
 static uint8_t boot_stepper_attempts;
 
 static int32_t planned_heading_deg;
 static int32_t center_first_mm;
 static int32_t center_second_mm;
+static int32_t raw_color_anchor_dx10;
+static int32_t raw_color_anchor_dy10;
+static int32_t coarse_previous_forward_mm;
+static int32_t coarse_previous_left_mm;
 static int32_t target_distance_mm;
 static int32_t nudge_target_mm;
 static int32_t vision_anchor_dx10;
@@ -198,12 +222,13 @@ static bool center_second_forward;
 static bool center_second_pending;
 static bool vision_anchor_valid;
 static bool start_requested;
-static bool boot_restart_for_start;
 static bool button_down = true;
 static bool button_raw_down = true;
 static bool camera_light_on;
 static bool final_stepper_started;
 static bool reference_fallback;
+static uint32_t raw_color_stable_at;
+static uint32_t coarse_last_reversal_at;
 static const char *fault_reason = "NONE";
 static task_code_t task;
 
@@ -238,9 +263,6 @@ void mission_abort(const char *reason, uint32_t now)
     stepper_stop();
     k230_request("STOP");
     competition_cancel();
-    servo_release(SERVO_GIMBAL);
-    servo_release(SERVO_STAGE);
-    servo_release(SERVO_GRIPPER);
     camera_light_on = false;
     start_requested = false;
     fault_reason = reason ? reason : "ABORT";
@@ -386,6 +408,16 @@ static void start_reference_alignment(mission_area_t next_area, uint32_t now)
     vision_kind = VISION_REFERENCE;
     vision_step = 1;
     vision_moves = 0;
+    raw_approach_color = 0;
+    raw_approach_step = 0;
+    raw_color_anchor_dx10 = 0;
+    raw_color_anchor_dy10 = 0;
+    raw_color_stable_at = 0;
+    coarse_reversals = 0;
+    coarse_recoveries = 0;
+    coarse_previous_forward_mm = 0;
+    coarse_previous_left_mm = 0;
+    coarse_last_reversal_at = 0;
     vision_started = now;
     vision_request_at = now;
     reference_fallback = false;
@@ -451,6 +483,23 @@ static void request_reference_again(uint32_t now)
     vision_request_at = now;
 }
 
+static void restart_reference_measurement(uint32_t now, const char *why)
+{
+    motion_stop();
+    if (++coarse_recoveries > COARSE_RECOVERY_LIMIT) {
+        mission_abort("REFERENCE_COARSE_UNSTABLE", now);
+        return;
+    }
+    coarse_reversals = 0;
+    coarse_previous_forward_mm = 0;
+    coarse_previous_left_mm = 0;
+    vision_moves = 0;
+    phase_at = now;
+    vision_step = 5;
+    log_printf("[MISSION] coarse reacquire %s attempt=%u/%u\r\n",
+               why, (unsigned)coarse_recoveries, (unsigned)COARSE_RECOVERY_LIMIT);
+}
+
 static bool recorded_move_ok(int32_t target_mm, int32_t tolerance_mm)
 {
     bool recorded = false;
@@ -461,7 +510,7 @@ static bool recorded_move_ok(int32_t target_mm, int32_t tolerance_mm)
 
 static void finish_reference_alignment(uint32_t now)
 {
-    servo_set_angle(SERVO_GIMBAL, 180);
+    servo_set_angle(SERVO_GIMBAL, START_GIMBAL_DEG);
     phase_at = now;
     service_setup_step = 4;
     camera_light_on = false;
@@ -514,7 +563,32 @@ static void poll_reference_alignment(uint32_t now, bool stationary)
         return;
     }
 
+    if (vision_step == 5U) {
+        if (!elapsed(now, phase_at, COARSE_REACQUIRE_MS)) return;
+        request_reference_again(now);
+        vision_step = 1;
+        return;
+    }
     if (vision_step == 2U) {
+        if (motion_busy()) return;
+        if (!recorded_move_ok(target_distance_mm, CENTER_TOL_MM)) {
+            mission_abort("REFERENCE_COARSE_MOVE", now);
+            return;
+        }
+        if (center_second_pending) {
+            center_second_pending = false;
+            motion_center_move(center_second_forward ? center_second_mm : 0,
+                               center_second_forward ? 0 : center_second_mm,
+                               planned_heading_deg);
+            target_distance_mm = center_second_mm;
+            vision_step = 6;
+            return;
+        }
+        request_reference_again(now);
+        vision_step = 1;
+        return;
+    }
+    if (vision_step == 6U) {
         if (motion_busy()) return;
         if (!recorded_move_ok(target_distance_mm, CENTER_TOL_MM)) {
             mission_abort("REFERENCE_COARSE_MOVE", now);
@@ -567,7 +641,16 @@ static void poll_reference_alignment(uint32_t now, bool stationary)
         request_reference_again(now);
         return;
     }
-    const int32_t offset_sign = area == AREA_RAW_1 || area == AREA_RAW_2 ? 1 : 0;
+    const bool raw_reference = (area == AREA_RAW_1 || area == AREA_RAW_2) &&
+                               vision_kind == VISION_REFERENCE;
+    if (raw_reference) {
+        if (sample.color < 1U || sample.color > 3U) {
+            request_reference_again(now);
+            return;
+        }
+    }
+
+    const int32_t offset_sign = raw_reference ? 1 : 0;
     int32_t forward = rounded_mm(-sample.dx10);
     int32_t left = rounded_mm(sample.dy10);
     if (offset_sign && vision_kind == VISION_REFERENCE) {
@@ -583,17 +666,157 @@ static void poll_reference_alignment(uint32_t now, bool stationary)
         left += rounded_mm(store_offset_y10);
     }
 
+    if (raw_reference) {
+        if (raw_approach_step == 0U) {
+            raw_approach_color = sample.color;
+            raw_color_anchor_dx10 = sample.dx10;
+            raw_color_anchor_dy10 = sample.dy10;
+            raw_color_stable_at = now;
+            raw_approach_step = 1;
+            log_printf("[MISSION] raw color lock=%u, stability started\r\n",
+                       (unsigned)raw_approach_color);
+            request_reference_again(now);
+            return;
+        }
+        if (raw_approach_step == 1U) {
+            if (sample.color != raw_approach_color) {
+                request_reference_again(now);
+                return;
+            }
+            if (abs(sample.dx10 - raw_color_anchor_dx10) > RAW_COLOR_STABLE_TOL_D10 ||
+                abs(sample.dy10 - raw_color_anchor_dy10) > RAW_COLOR_STABLE_TOL_D10) {
+                raw_color_anchor_dx10 = sample.dx10;
+                raw_color_anchor_dy10 = sample.dy10;
+                raw_color_stable_at = now;
+                request_reference_again(now);
+                return;
+            }
+            if (!elapsed(now, raw_color_stable_at, RAW_COLOR_STABLE_MS)) {
+                request_reference_again(now);
+                return;
+            }
+            if (!sample.coarse) {
+                raw_approach_step = 4;
+                log_printf("[MISSION] raw initial circle complete color=%u, skip approach\r\n",
+                           (unsigned)raw_approach_color);
+            } else {
+                if (abs(forward) > CENTER_MAX_MM || abs(left) > CENTER_MAX_MM) {
+                    mission_abort("RAW_APPROACH_RANGE", now);
+                    return;
+                }
+                const bool forward_axis = abs(forward) >= abs(left);
+                const int32_t error = forward_axis ? forward : left;
+                if (error == 0) {
+                    raw_color_stable_at = now;
+                    request_reference_again(now);
+                    return;
+                }
+                const int32_t magnitude = abs(error) > RAW_APPROACH_STEP_MM ?
+                                          RAW_APPROACH_STEP_MM : abs(error);
+                const int32_t distance = error > 0 ? magnitude : -magnitude;
+                ++vision_moves;
+                log_printf("[MISSION] raw color=%u stable, forward=%ld left=%ld move=%ld\r\n",
+                           (unsigned)raw_approach_color, (long)forward, (long)left,
+                           (long)distance);
+                center_second_pending = false;
+                motion_center_move(forward_axis ? distance : 0,
+                                   forward_axis ? 0 : distance,
+                                   planned_heading_deg);
+                target_distance_mm = distance;
+                raw_approach_step = 2;
+                vision_step = 2;
+                return;
+            }
+        }
+        if (raw_approach_step == 2U) {
+            raw_approach_color = sample.color;
+            raw_color_anchor_dx10 = sample.dx10;
+            raw_color_anchor_dy10 = sample.dy10;
+            raw_color_stable_at = now;
+            raw_approach_step = 3;
+            log_printf("[MISSION] raw reacquire color=%u, stability started\r\n",
+                       (unsigned)raw_approach_color);
+            request_reference_again(now);
+            return;
+        }
+        if (raw_approach_step == 3U) {
+            if (sample.color != raw_approach_color) {
+                raw_approach_color = sample.color;
+                raw_color_anchor_dx10 = sample.dx10;
+                raw_color_anchor_dy10 = sample.dy10;
+                raw_color_stable_at = now;
+                log_printf("[MISSION] raw new color=%u, stability restarted\r\n",
+                           (unsigned)raw_approach_color);
+                request_reference_again(now);
+                return;
+            }
+            if (abs(sample.dx10 - raw_color_anchor_dx10) > RAW_COLOR_STABLE_TOL_D10 ||
+                abs(sample.dy10 - raw_color_anchor_dy10) > RAW_COLOR_STABLE_TOL_D10) {
+                raw_color_anchor_dx10 = sample.dx10;
+                raw_color_anchor_dy10 = sample.dy10;
+                raw_color_stable_at = now;
+                request_reference_again(now);
+                return;
+            }
+            if (!elapsed(now, raw_color_stable_at, RAW_COLOR_STABLE_MS)) {
+                request_reference_again(now);
+                return;
+            }
+            if (sample.coarse) {
+                request_reference_again(now);
+                return;
+            }
+            raw_approach_step = 4;
+            log_printf("[MISSION] raw circle complete color=%u\r\n",
+                       (unsigned)raw_approach_color);
+        }
+    }
+
     if (sample.coarse) {
-        const bool forward_axis = abs(forward) >= abs(left);
-        const int32_t error = forward_axis ? forward : left;
-        if (error == 0 || ++vision_moves > 30U) {
+        if (abs(forward) > CENTER_MAX_MM || abs(left) > CENTER_MAX_MM) {
             mission_abort("REFERENCE_COARSE_RANGE", now);
             return;
         }
-        motion_center_move(forward_axis ? (error > 0 ? COARSE_STEP_MM : -COARSE_STEP_MM) : 0,
-                           forward_axis ? 0 : (error > 0 ? COARSE_STEP_MM : -COARSE_STEP_MM),
+        const bool forward_axis = abs(forward) >= abs(left);
+        center_first_mm = forward_axis ? forward : left;
+        center_second_mm = forward_axis ? left : forward;
+        if (center_first_mm == 0) {
+            restart_reference_measurement(now, "ZERO_OFFSET");
+            return;
+        }
+
+        const int64_t dot = (int64_t)forward * coarse_previous_forward_mm +
+                            (int64_t)left * coarse_previous_left_mm;
+        if (vision_moves && dot < 0) {
+            const bool recent = coarse_last_reversal_at != 0U &&
+                !elapsed(now, coarse_last_reversal_at, COARSE_REVERSAL_WINDOW_MS);
+            coarse_reversals = recent ? (uint8_t)(coarse_reversals + 1U) : 1U;
+            coarse_last_reversal_at = now;
+            log_printf("[MISSION] coarse reversal count=%u forward=%ld left=%ld\r\n",
+                       (unsigned)coarse_reversals, (long)forward, (long)left);
+            if (coarse_reversals >= COARSE_REVERSAL_LIMIT) {
+                restart_reference_measurement(now, "REVERSAL");
+                return;
+            }
+        } else {
+            coarse_reversals = 0;
+        }
+
+        coarse_previous_forward_mm = forward;
+        coarse_previous_left_mm = left;
+        if (++vision_moves > COARSE_MAX_SCANS) {
+            restart_reference_measurement(now, "SCAN_LIMIT");
+            return;
+        }
+
+        log_printf("[MISSION] coarse lock forward=%ld left=%ld scan=%u\r\n",
+                   (long)forward, (long)left, (unsigned)vision_moves);
+        center_second_forward = !forward_axis;
+        center_second_pending = center_second_mm != 0;
+        motion_center_move(forward_axis ? center_first_mm : 0,
+                           forward_axis ? 0 : center_first_mm,
                            planned_heading_deg);
-        target_distance_mm = COARSE_STEP_MM;
+        target_distance_mm = center_first_mm;
         vision_step = 2;
         return;
     }
@@ -757,6 +980,7 @@ static void raw_service_poll(uint32_t now, bool stationary)
         vision_anchor_valid = false;
         vision_started = now;
         vision_request_at = now;
+        camera_light_on = true;
         if (!k230_request(command)) {
             mission_abort("RAW_COLOR_BUSY", now);
             return;
@@ -774,6 +998,12 @@ static void raw_service_poll(uint32_t now, bool stationary)
                 (void)k230_request(command);
                 vision_request_at = now;
             }
+            return;
+        }
+        if (sample.color == expected_color && sample.grab_ready) {
+            camera_light_on = false;
+            command_servo10(SERVO_GRIPPER, 1250, now);
+            service_step = 4;
             return;
         }
         if (sample.color != expected_color || sample.moving) {
@@ -795,7 +1025,8 @@ static void raw_service_poll(uint32_t now, bool stationary)
             return;
         }
         if (!elapsed(now, color_stable_at, COLOR_STABLE_MS)) return;
-        command_servo10(SERVO_GRIPPER, 125, now);
+        camera_light_on = false;
+        command_servo10(SERVO_GRIPPER, 1250, now);
         service_step = 4;
         return;
     case 4:
@@ -892,7 +1123,7 @@ static void process_place_poll(uint32_t now, bool stationary)
         return;
     case 4:
         if (!stepper_wait_ok(now, "PROCESS_DOWN_10_FAULT")) return;
-        command_servo10(SERVO_GRIPPER, 125, now);
+        command_servo10(SERVO_GRIPPER, 1250, now);
         service_step = 5;
         return;
     case 5:
@@ -984,7 +1215,7 @@ static void process_pick_poll(uint32_t now, bool stationary)
         return;
     case 4:
         if (!stepper_wait_ok(now, "PICK_DOWN_125_FAULT")) return;
-        command_servo10(SERVO_GRIPPER, 125, now);
+        command_servo10(SERVO_GRIPPER, 1250, now);
         service_step = 5;
         return;
     case 5:
@@ -1097,7 +1328,7 @@ static void store_service_poll(uint32_t now, bool stationary)
         return;
     case 5:
         if (!stepper_wait_ok(now, "STORE_DOWN_10_FAULT")) return;
-        command_servo10(SERVO_GRIPPER, 125, now);
+        command_servo10(SERVO_GRIPPER, 1250, now);
         service_step = 6;
         return;
     case 6:
@@ -1192,10 +1423,17 @@ static void start_qr_scan(uint32_t now)
 static void route_leg_finished(uint32_t now)
 {
     if (route_cycle == 0U && start_zone == 1U && route_leg == 1U) {
+#if QR_SCAN_ENABLED
         motion_route_move_at(0, QR_SHIFT_MM, planned_heading_deg);
         set_phase(PHASE_ROUTE_QR_LEFT, now);
         leg_started = now;
         return;
+#else
+        log_printf("[MISSION] QR bypass, task=%s, join route leg=3\r\n",
+                   QR_FIXED_TASK_CODE);
+        begin_route_leg(now, 2U);
+        return;
+#endif
     }
     if (route_cycle == 0U && route_leg == 4U) {
         resume_leg = 5;
@@ -1326,12 +1564,11 @@ static void poll_qr(uint32_t now)
     set_phase(PHASE_ROUTE_QR_RESET_LOW, now);
 }
 
-static void restart_initial_pose(uint32_t now, bool for_pending_start)
+static void restart_initial_pose(uint32_t now)
 {
     log_printf("[MISSION] restarting initial pose\r\n");
-    boot_restart_for_start = for_pending_start;
-    start_servo_step = 0;
-    servo_set_angle(SERVO_GIMBAL, 180);
+    servo_set_angle(SERVO_GIMBAL, START_GIMBAL_DEG);
+    camera_light_on = true;
     set_phase(PHASE_START_GIMBAL_WAIT, now);
 }
 
@@ -1341,10 +1578,9 @@ static void start_button_cycle(uint32_t now)
     button_released_at = 0;
     qr_reset_count = 0;
     boot_stepper_attempts = 0;
-    start_servo_step = 0;
-    boot_restart_for_start = false;
     competition_cancel();
-    servo_set_angle(SERVO_GIMBAL, 180);
+    servo_set_angle(SERVO_GIMBAL, START_GIMBAL_DEG);
+    camera_light_on = true;
     set_phase(PHASE_START_GIMBAL_WAIT, now);
     log_printf("[MISSION] start pressed, gimbal=180\r\n");
 }
@@ -1353,70 +1589,18 @@ static void poll_boot(uint32_t now)
 {
     switch (phase) {
     case PHASE_BOOT_SERVO:
-        boot_servo_step = 0;
-        servo_set_angle(SERVO_GIMBAL, 30);
         boot_servo_step = 1;
+        servo_set_angle(SERVO_GRIPPER, BOOT_GRIPPER_DEG);
         set_phase(PHASE_BOOT_SERVO_WAIT, now);
         return;
     case PHASE_BOOT_SERVO_WAIT:
-        if (!elapsed(now, phase_at, SERVO_SETTLE_MS)) return;
+        if (!elapsed(now, phase_at, BOOT_SERVO_SETTLE_MS)) return;
         if (boot_servo_step == 1U) {
-            servo_set_angle(SERVO_GRIPPER, 110);
+            servo_set_angle(SERVO_STAGE, BOOT_STAGE_DEG);
             boot_servo_step = 2;
             phase_at = now;
-        } else if (boot_servo_step == 2U) {
-            servo_set_angle(SERVO_STAGE, 0);
-            boot_servo_step = 3;
-            phase_at = now;
         } else {
-            servo_release(SERVO_GIMBAL);
-            servo_release(SERVO_STAGE);
-            servo_release(SERVO_GRIPPER);
-            log_printf("[MISSION] power-on servo pose complete\r\n");
-            set_phase(PHASE_IDLE, now);
-        }
-        return;
-    case PHASE_BOOT_STEPPER:
-        if (!stepper_ready()) {
-            if (stepper_busy()) {
-                if (elapsed(now, phase_at, STEPPER_TIMEOUT_MS)) {
-                    stepper_stop();
-                    phase_at = now;
-                }
-            } else if (elapsed(now, phase_at, 1000U)) {
-                stepper_reset();
-                phase_at = now;
-            }
-            return;
-        }
-        if (!stepper_prepare_camera()) return;
-        if (++boot_stepper_attempts > 5U) {
-            mission_abort("HEIGHT_UNSET", now);
-            return;
-        }
-        set_phase(PHASE_BOOT_STEPPER_WAIT, now);
-        return;
-    case PHASE_BOOT_STEPPER_WAIT:
-        if (stepper_busy()) {
-            if (elapsed(now, phase_at, STEPPER_TIMEOUT_MS)) {
-                stepper_stop();
-                phase_at = now;
-            }
-            return;
-        }
-        if (!stepper_camera_ready()) {
-            if (elapsed(now, phase_at, 2000U)) {
-                stepper_reset();
-                set_phase(PHASE_BOOT_STEPPER, now);
-            }
-            return;
-        }
-        boot_stepper_attempts = 0;
-        log_printf("[MISSION] initialization complete\r\n");
-        if (boot_restart_for_start || start_requested) {
-            servo_set_angle(SERVO_GIMBAL, 180);
-            set_phase(PHASE_START_GIMBAL_WAIT, now);
-        } else {
+            log_printf("[MISSION] power-on support pose complete, gimbal waits for PE2\r\n");
             set_phase(PHASE_IDLE, now);
         }
         return;
@@ -1429,20 +1613,8 @@ static void poll_start(uint32_t now, bool stationary)
 {
     switch (phase) {
     case PHASE_START_GIMBAL_WAIT:
-        if (!elapsed(now, phase_at, SERVO_SETTLE_MS)) return;
-        servo_set_angle(SERVO_STAGE, 0);
-        start_servo_step = 1;
-        set_phase(PHASE_START_OTHER_SERVO_WAIT, now);
-        return;
-    case PHASE_START_OTHER_SERVO_WAIT:
-        if (!elapsed(now, phase_at, SERVO_SETTLE_MS)) return;
-        if (start_servo_step == 1U) {
-            servo_set_angle(SERVO_GRIPPER, 110);
-            start_servo_step = 2;
-            phase_at = now;
-        } else {
-            set_phase(PHASE_START_STEPPER, now);
-        }
+        if (!elapsed(now, phase_at, START_GIMBAL_SETTLE_MS)) return;
+        set_phase(PHASE_START_STEPPER, now);
         return;
     case PHASE_START_STEPPER:
         if (!stepper_ready()) {
@@ -1482,7 +1654,7 @@ static void poll_start(uint32_t now, bool stationary)
     case PHASE_START_ZONE:
         if (k230_state() != K_IDLE && k230_state() != K_FAULT) {
             if (elapsed(now, phase_at, K230_READY_MS)) {
-                restart_initial_pose(now, true);
+                restart_initial_pose(now);
             }
             return;
         }
@@ -1492,7 +1664,7 @@ static void poll_start(uint32_t now, bool stationary)
                 k230_request("STOP");
             }
             if (elapsed(now, phase_at, K230_READY_MS)) {
-                restart_initial_pose(now, true);
+                restart_initial_pose(now);
             }
             return;
         }
@@ -1505,16 +1677,18 @@ static void poll_start(uint32_t now, bool stationary)
         return;
     case PHASE_START_ZONE_WAIT:
         if (elapsed(now, phase_at, ZONE_RESULT_MS)) {
+            camera_light_on = false;
             k230_zone_end();
-            restart_initial_pose(now, true);
+            restart_initial_pose(now);
             return;
         }
         if (k230_zone_sequence() == zone_sequence_at) return;
         {
             const unsigned zone = k230_zone();
+            camera_light_on = false;
             k230_zone_end();
             if (zone != 1U && zone != 2U) {
-                restart_initial_pose(now, true);
+                restart_initial_pose(now);
                 return;
             }
             start_zone = (uint8_t)zone;
@@ -1527,7 +1701,9 @@ static void poll_start(uint32_t now, bool stationary)
         if (button_released_at == 0U) return;
         if (!elapsed(now, button_released_at, START_BUTTON_DELAY_MS)) return;
         if (stationary_ready(stationary)) {
+#if QR_SCAN_ENABLED
             task.batch[0][0] = (load_t){0};
+#endif
             planned_heading_deg = 0;
             route_cycle = 0;
             route_leg = 0;
@@ -1538,7 +1714,7 @@ static void poll_start(uint32_t now, bool stationary)
         }
         if (elapsed(now, button_released_at, START_GATE_MS)) {
             log_printf("[MISSION] START_NOT_READY, retrying initialization\r\n");
-            restart_initial_pose(now, true);
+            restart_initial_pose(now);
         }
         return;
     default:
@@ -1592,13 +1768,11 @@ static void poll_final(uint32_t now)
             final_servo_step = 3;
             phase_at = now;
         } else {
-            servo_release(SERVO_GIMBAL);
-            servo_release(SERVO_STAGE);
-            servo_release(SERVO_GRIPPER);
-            set_phase(PHASE_FINAL_RELEASE, now);
+            log_printf("[MISSION] final servo pose complete, hold PWM\r\n");
+            set_phase(PHASE_FINAL_HOLD, now);
         }
         return;
-    case PHASE_FINAL_RELEASE:
+    case PHASE_FINAL_HOLD:
         motion_stop();
         camera_light_on = false;
         start_requested = false;
@@ -1629,7 +1803,6 @@ void mission_init(uint32_t now)
     service_step = 0;
     service_setup_step = 0;
     boot_servo_step = 0;
-    start_servo_step = 0;
     final_servo_step = 0;
     current_slot = 2;
     service_batch = 0;
@@ -1648,11 +1821,19 @@ void mission_init(uint32_t now)
     vision_anchor_valid = false;
     center_second_pending = false;
     start_requested = false;
-    boot_restart_for_start = false;
     camera_light_on = false;
     final_stepper_started = false;
     fault_reason = "NONE";
     task = (task_code_t){0};
+#if !QR_SCAN_ENABLED
+    if (!task_parse(QR_FIXED_TASK_CODE, TASK_LENGTH, &task)) {
+        fault_reason = "QR_FIXED_TASK_INVALID";
+        phase = PHASE_FAULT;
+        return;
+    }
+    log_printf("[MISSION] QR scan disabled, fixed task=%s\r\n",
+               QR_FIXED_TASK_CODE);
+#endif
     esp_reset_init();
     log_printf("[MISSION] power-on servo pose pending\r\n");
 }
@@ -1662,11 +1843,8 @@ void mission_poll(uint32_t now, bool stationary)
     switch (phase) {
     case PHASE_BOOT_SERVO:
     case PHASE_BOOT_SERVO_WAIT:
-    case PHASE_BOOT_STEPPER:
-    case PHASE_BOOT_STEPPER_WAIT:
         poll_boot(now);
         return;
-    case PHASE_START_OTHER_SERVO_WAIT:
     case PHASE_START_STEPPER:
     case PHASE_START_STEPPER_WAIT:
     case PHASE_START_GIMBAL_WAIT:
@@ -1715,7 +1893,7 @@ void mission_poll(uint32_t now, bool stationary)
         return;
     case PHASE_FINAL_STEPPER:
     case PHASE_FINAL_SERVO:
-    case PHASE_FINAL_RELEASE:
+    case PHASE_FINAL_HOLD:
         poll_final(now);
         return;
     case PHASE_IDLE:
@@ -1737,8 +1915,7 @@ void mission_button_poll(uint32_t now, bool pressed, bool stationary)
         return;
     button_down = pressed;
 
-    if (phase == PHASE_BOOT_SERVO || phase == PHASE_BOOT_SERVO_WAIT ||
-        phase == PHASE_BOOT_STEPPER || phase == PHASE_BOOT_STEPPER_WAIT) {
+    if (phase == PHASE_BOOT_SERVO || phase == PHASE_BOOT_SERVO_WAIT) {
         return;
     }
     if (!pressed) {
@@ -1783,13 +1960,12 @@ bool mission_button_ready(bool stationary)
 void mission_report(uint32_t now)
 {
     static const char *const names[] = {
-        "BOOT_SERVO", "BOOT_SERVO_WAIT", "BOOT_STEPPER",
-        "BOOT_STEPPER_WAIT", "IDLE", "START_GIMBAL_WAIT",
-        "START_OTHER_SERVO_WAIT", "START_STEPPER", "START_STEPPER_WAIT",
+        "BOOT_SERVO", "BOOT_SERVO_WAIT", "IDLE", "START_STEPPER",
+        "START_STEPPER_WAIT", "START_GIMBAL_WAIT",
         "START_ZONE", "START_ZONE_WAIT", "START_SAFETY", "ROUTE", "NUDGE",
         "QR_LEFT", "QR_WAIT", "QR_RIGHT", "QR_RESET_LOW", "QR_RESET_WAIT",
         "ALIGN", "SERVICE", "SERVICE_ALIGN", "FINAL_STEPPER", "FINAL_SERVO",
-        "FINAL_RELEASE", "DONE", "FAULT"
+        "FINAL_HOLD", "DONE", "FAULT"
     };
     log_printf("#MISSION,%s,zone=%u,cycle=%u,leg=%u,area=%u,item=%u,step=%u,fallback=%u,fault=%s,now=%lu\r\n",
                names[phase], (unsigned)start_zone, (unsigned)(route_cycle + 1U),

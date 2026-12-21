@@ -10,6 +10,8 @@ FW = ROOT / "firmware/f407_4motor"
 SUITES = {
     "vision": ("task_code", "competition", "k230"),
     "mission": (),
+    "stage1": ("../stage1/stage", "../stage1/serial", "motion", "profile",
+               "k230", "competition", "task_code"),
     "imu_mount": ("imu_mount",),
     "teach": ("teach",),
     "inertial": ("inertial",),

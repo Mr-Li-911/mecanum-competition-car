@@ -32,7 +32,10 @@ static int32_t fake_stepper_move;
 static int16_t fake_gimbal_angle;
 static int16_t fake_stage_angle;
 static int16_t fake_gripper_angle;
+static int16_t fake_gripper_angle10;
 static unsigned stepper_move_count;
+static unsigned center_move_count;
+static unsigned servo_release_count;
 static k230_state_t fake_k230_state;
 static bool fake_k230_has_sample;
 static bool fake_k230_missed;
@@ -59,7 +62,8 @@ void motion_route_move_at(int32_t x, int32_t y, int32_t heading)
 void motion_route_turn_to(int32_t heading) { (void)heading; }
 void motion_center_move(int32_t x, int32_t y, int32_t heading)
 {
-    fake_brake_distance = abs((int)x);
+    ++center_move_count;
+    fake_brake_distance = abs((int)(x ? x : y));
     fake_brake_recorded = true;
     (void)y; (void)heading;
 }
@@ -90,9 +94,12 @@ void servo_set_angle(uint8_t idx, int16_t angle)
 }
 void servo_set_angle10(uint8_t idx, int16_t angle10)
 {
-    (void)idx; (void)angle10;
+    if (idx == SERVO_GRIPPER) {
+        fake_gripper_angle10 = angle10;
+        fake_gripper_angle = (int16_t)((angle10 + 5) / 10);
+    }
 }
-void servo_release(uint8_t idx) { (void)idx; }
+void servo_release(uint8_t idx) { (void)idx; ++servo_release_count; }
 
 bool stepper_move(int32_t pulses, uint16_t rpm)
 {
@@ -179,6 +186,16 @@ static void reset_fixture(void)
     expected_color = 0;
     vision_step = 0;
     vision_moves = 0;
+    raw_approach_color = 0;
+    raw_approach_step = 0;
+    raw_color_anchor_dx10 = 0;
+    raw_color_anchor_dy10 = 0;
+    raw_color_stable_at = 0;
+    coarse_reversals = 0;
+    coarse_recoveries = 0;
+    coarse_previous_forward_mm = 0;
+    coarse_previous_left_mm = 0;
+    coarse_last_reversal_at = 0;
     reference_fallback = false;
     fake_motion_busy = false;
     fake_imu_ok = true;
@@ -190,7 +207,10 @@ static void reset_fixture(void)
     fake_gimbal_angle = -1;
     fake_stage_angle = -1;
     fake_gripper_angle = -1;
+    fake_gripper_angle10 = -1;
     stepper_move_count = 0;
+    center_move_count = 0;
+    servo_release_count = 0;
     fake_k230_state = K_IDLE;
     fake_k230_has_sample = false;
     fake_k230_missed = false;
@@ -226,6 +246,137 @@ static void test_reference_sample_is_consumed(void)
 
     assert(k230_request_count == 0);
     assert(phase == PHASE_SERVICE);
+}
+
+static void test_raw_initial_color_locks_then_moves_20_after_one_second(void)
+{
+    reset_fixture();
+    phase = PHASE_ROUTE_ALIGN;
+    area = AREA_RAW_1;
+    vision_kind = VISION_REFERENCE;
+    vision_step = 1;
+    vision_started = 0;
+    vision_request_at = 0;
+    fake_k230_state = K_IDLE;
+    fake_k230_has_sample = true;
+    fake_k230_sample = (k230_sample_t){
+        .dx10 = -300, .dy10 = 0, .color = 2, .coarse = true
+    };
+
+    poll_reference_alignment(100, true);
+    assert(raw_approach_color == 2);
+    assert(raw_approach_step == 1);
+    assert(center_move_count == 0);
+
+    fake_k230_sample.color = 3;
+    poll_reference_alignment(200, true);
+    assert(vision_step == 1);
+    assert(raw_approach_color == 2);
+    assert(center_move_count == 0);
+
+    fake_k230_sample.color = 2;
+    poll_reference_alignment(1200, true);
+    assert(vision_step == 2);
+    assert(raw_approach_step == 2);
+    assert(center_move_count == 1);
+    assert(fake_brake_distance == RAW_APPROACH_STEP_MM);
+    assert(!center_second_pending);
+}
+
+static void test_raw_initial_complete_circle_skips_20_mm_approach(void)
+{
+    reset_fixture();
+    phase = PHASE_ROUTE_ALIGN;
+    area = AREA_RAW_1;
+    vision_kind = VISION_REFERENCE;
+    vision_step = 1;
+    vision_started = 0;
+    vision_request_at = 0;
+    fake_k230_state = K_IDLE;
+    fake_k230_has_sample = true;
+    fake_k230_sample = (k230_sample_t){
+        .dx10 = -100, .dy10 = 0, .color = 2, .coarse = false
+    };
+    for (unsigned batch = 0; batch < 2; batch++) {
+        for (unsigned item = 0; item < 3; item++) {
+            task.batch[batch][item] = (load_t){
+                .color = (uint8_t)(item + 1U),
+                .process_slot = (uint8_t)(item + 1U),
+                .store_slot = (uint8_t)(item + 1U)
+            };
+        }
+    }
+
+    poll_reference_alignment(100, true);
+    assert(raw_approach_step == 1);
+    assert(center_move_count == 0);
+
+    poll_reference_alignment(1100, true);
+    assert(raw_approach_step == 4);
+    assert(vision_moves == 0);
+    assert(center_move_count == 1);
+    assert(fake_brake_distance == 10);
+    assert(vision_step == 3);
+
+    poll_reference_alignment(1200, true);
+    assert(phase == PHASE_SERVICE);
+    assert(service_kind == SERVICE_RAW);
+}
+
+static void test_raw_new_color_stabilizes_before_full_circle_alignment(void)
+{
+    reset_fixture();
+    phase = PHASE_ROUTE_ALIGN;
+    area = AREA_RAW_1;
+    vision_kind = VISION_REFERENCE;
+    vision_started = 0;
+    vision_request_at = 0;
+    fake_k230_state = K_IDLE;
+    fake_k230_has_sample = true;
+    fake_k230_sample = (k230_sample_t){
+        .dx10 = -300, .dy10 = 0, .color = 1, .coarse = true
+    };
+    for (unsigned batch = 0; batch < 2; batch++) {
+        for (unsigned item = 0; item < 3; item++) {
+            task.batch[batch][item] = (load_t){
+                .color = (uint8_t)(item + 1U),
+                .process_slot = (uint8_t)(item + 1U),
+                .store_slot = (uint8_t)(item + 1U)
+            };
+        }
+    }
+
+    poll_reference_alignment(100, true);
+    poll_reference_alignment(1100, true);
+    assert(vision_step == 2);
+    assert(center_move_count == 1);
+    poll_reference_alignment(1200, true);
+    assert(vision_step == 1);
+
+    fake_k230_sample = (k230_sample_t){
+        .dx10 = -200, .dy10 = 0, .color = 3, .coarse = true
+    };
+    poll_reference_alignment(1300, true);
+    assert(raw_approach_color == 3);
+    assert(raw_approach_step == 3);
+    poll_reference_alignment(1800, true);
+    assert(raw_approach_step == 3);
+    assert(center_move_count == 1);
+
+    poll_reference_alignment(2300, true);
+    assert(raw_approach_step == 3);
+    assert(center_move_count == 1);
+
+    fake_k230_sample.coarse = false;
+    poll_reference_alignment(2400, true);
+    assert(raw_approach_step == 4);
+    assert(vision_step == 3);
+    assert(fake_brake_distance == 20);
+    assert(center_move_count == 2);
+
+    poll_reference_alignment(2500, true);
+    assert(phase == PHASE_SERVICE);
+    assert(service_kind == SERVICE_RAW);
 }
 
 static void test_reference_fallback_uses_original_budget(void)
@@ -270,10 +421,50 @@ static void test_raw_expected_color_is_loaded(void)
     assert(fake_gimbal_angle == -1);
 
     raw_service_poll(SERVO_SETTLE_MS * 2U, true);
-    assert(fake_gimbal_angle == 180);
+    assert(fake_gimbal_angle == START_GIMBAL_DEG);
 
     raw_service_poll(SERVO_SETTLE_MS * 3U, true);
     assert(service_step == 1);
+
+    raw_service_poll(SERVO_SETTLE_MS * 4U, true);
+    assert(service_step == 2);
+    assert(fake_stepper_move == RAW_DOWN_MM * STEPPER_PULSES_PER_MM);
+}
+
+static void test_raw_full_color_grab_closes_gripper_immediately(void)
+{
+    reset_fixture();
+    phase = PHASE_SERVICE;
+    service_kind = SERVICE_RAW;
+    expected_color = 1;
+    service_step = 3;
+    vision_started = 0;
+    camera_light_on = true;
+    fake_k230_state = K_TRACK;
+    fake_k230_has_sample = true;
+    fake_k230_sample = (k230_sample_t){
+        .dx10 = 0, .dy10 = 0, .color = 1, .moving = false,
+        .coarse = false, .grab_ready = true
+    };
+
+    raw_service_poll(100, true);
+
+    assert(service_step == 4);
+    assert(!camera_light_on);
+    assert(fake_gripper_angle10 == 1250);
+    assert(fake_gripper_angle == 125);
+}
+
+static void test_route_leg3_is_920_mm(void)
+{
+    assert(route[2].zone1 == FORWARD && route[2].zone2 == FORWARD);
+    assert(route[2].amount1 == 920 && route[2].amount2 == 920);
+}
+
+static void test_route_leg4_is_850_mm(void)
+{
+    assert(route[3].zone1 == LEFT && route[3].zone2 == LEFT);
+    assert(route[3].amount1 == 850 && route[3].amount2 == 850);
 }
 
 static void test_stepper_up_directions(void)
@@ -339,32 +530,55 @@ static void test_button_presses_gimbal_180_first(void)
     mission_button_poll(231, true, true);
 
     assert(phase == PHASE_START_GIMBAL_WAIT);
-    assert(fake_gimbal_angle == 180);
+    assert(fake_gimbal_angle == START_GIMBAL_DEG);
     assert(fake_stepper_move == 0);
+    assert(camera_light_on);
+    assert(fake_stage_angle == -1);
+    assert(fake_gripper_angle == -1);
+
+    poll_start(phase_at + START_GIMBAL_SETTLE_MS - 1U, true);
+    assert(phase == PHASE_START_GIMBAL_WAIT);
+    poll_start(phase_at + START_GIMBAL_SETTLE_MS, true);
+    assert(phase == PHASE_START_STEPPER);
+    assert(camera_light_on);
+    assert(fake_stage_angle == -1);
+    assert(fake_gripper_angle == -1);
+
+    poll_start(phase_at + 1U, true);
+    assert(phase == PHASE_START_STEPPER_WAIT);
 }
 
-static void test_power_on_servo_pose(void)
+static void test_power_on_support_pose_defers_gimbal_and_stepper(void)
 {
     reset_fixture();
 
     mission_init(0);
+    assert(!camera_light_on);
     mission_poll(0, true);
 
     assert(phase == PHASE_BOOT_SERVO_WAIT);
-    assert(fake_gimbal_angle == 30);
+    assert(fake_gimbal_angle == -1);
     assert(fake_stage_angle == -1);
-    assert(fake_gripper_angle == -1);
+    assert(fake_gripper_angle == BOOT_GRIPPER_DEG);
+    assert(stepper_move_count == 0);
 
-    mission_poll(SERVO_SETTLE_MS, true);
-    assert(fake_gimbal_angle == 30);
+    mission_poll(BOOT_SERVO_SETTLE_MS - 1U, true);
+    assert(phase == PHASE_BOOT_SERVO_WAIT);
+    assert(fake_gimbal_angle == -1);
     assert(fake_stage_angle == -1);
-    assert(fake_gripper_angle == 110);
+    assert(fake_gripper_angle == BOOT_GRIPPER_DEG);
 
-    mission_poll(SERVO_SETTLE_MS * 2U, true);
-    assert(fake_stage_angle == 0);
+    mission_poll(BOOT_SERVO_SETTLE_MS, true);
+    assert(fake_stage_angle == BOOT_STAGE_DEG);
+    assert(fake_gripper_angle == BOOT_GRIPPER_DEG);
 
-    mission_poll(SERVO_SETTLE_MS * 3U, true);
+    mission_poll(BOOT_SERVO_SETTLE_MS * 2U, true);
     assert(phase == PHASE_IDLE);
+    assert(fake_gimbal_angle == -1);
+    assert(fake_stage_angle == BOOT_STAGE_DEG);
+    assert(fake_gripper_angle == BOOT_GRIPPER_DEG);
+    assert(stepper_move_count == 0);
+    assert(servo_release_count == 0);
 }
 
 static void test_start_delay_and_route_launch(void)
@@ -421,6 +635,33 @@ static void test_stepper_fault_stops_service(void)
 
     assert(phase == PHASE_FAULT);
     assert(strcmp(fault_reason, "PROCESS_DOWN_10_FAULT") == 0);
+    assert(servo_release_count == 0);
+}
+
+static void test_final_servo_pose_holds_pwm(void)
+{
+    reset_fixture();
+    phase = PHASE_FINAL_SERVO;
+    final_servo_step = 0;
+    phase_at = 0;
+
+    poll_final(0);
+    poll_final(SERVO_SETTLE_MS);
+    poll_final(SERVO_SETTLE_MS * 2U);
+    poll_final(SERVO_SETTLE_MS * 3U);
+
+    assert(phase == PHASE_FINAL_HOLD);
+    assert(fake_gimbal_angle == 30);
+    assert(fake_stage_angle == 0);
+    assert(fake_gripper_angle == BOOT_GRIPPER_DEG);
+    assert(servo_release_count == 0);
+
+    poll_final(SERVO_SETTLE_MS * 4U);
+    assert(phase == PHASE_DONE);
+    assert(fake_gimbal_angle == 30);
+    assert(fake_stage_angle == 0);
+    assert(fake_gripper_angle == 110);
+    assert(servo_release_count == 0);
 }
 
 static void test_preloaded_task_is_accepted(void)
@@ -445,19 +686,48 @@ static void test_preloaded_task_is_accepted(void)
     assert(service_batch == 0);
 }
 
+#if !QR_SCAN_ENABLED
+static void test_qr_bypass_joins_post_scan_route(void)
+{
+    reset_fixture();
+    mission_init(0);
+    assert(task_code_ready());
+
+    phase = PHASE_ROUTE_MOVE;
+    route_cycle = 0;
+    start_zone = 1;
+    route_leg = 1;
+
+    route_leg_finished(0);
+
+    assert(phase == PHASE_ROUTE_MOVE);
+    assert(route_leg == 2);
+}
+#endif
+
 int main(void)
 {
     test_reference_sample_is_consumed();
     test_reference_fallback_uses_original_budget();
+    test_raw_initial_color_locks_then_moves_20_after_one_second();
+    test_raw_initial_complete_circle_skips_20_mm_approach();
+    test_raw_new_color_stabilizes_before_full_circle_alignment();
     test_raw_expected_color_is_loaded();
+    test_raw_full_color_grab_closes_gripper_immediately();
+    test_route_leg3_is_920_mm();
+    test_route_leg4_is_850_mm();
     test_stepper_up_directions();
     test_boot_button_is_ignored();
     test_button_presses_gimbal_180_first();
-    test_power_on_servo_pose();
+    test_power_on_support_pose_defers_gimbal_and_stepper();
     test_start_delay_and_route_launch();
     test_route_service_map();
     test_stepper_fault_stops_service();
+    test_final_servo_pose_holds_pwm();
     test_preloaded_task_is_accepted();
+#if !QR_SCAN_ENABLED
+    test_qr_bypass_joins_post_scan_route();
+#endif
     puts("PASS: mission reference, color, route, stepper, button and safety");
     return 0;
 }

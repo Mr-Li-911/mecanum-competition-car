@@ -20,9 +20,8 @@ void servo_init(void)
         g_servo_angle[i] = SERVO_ANGLE_MAX / 2;
         servo_release(i);
     }
-    /* Competition startup owns the first commanded pose. In particular PE2
-       must be able to command the gimbal to 0 without an earlier boot pulse
-       already having moved it to the same angle. */
+    /* Competition startup owns the first commanded pose. PE2 commands the
+       gimbal to its configured start angle without an earlier PWM pulse. */
 }
 
 void servo_release(uint8_t idx)
