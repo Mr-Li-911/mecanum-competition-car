@@ -11,12 +11,14 @@ typedef enum {
     UART_ID_USART1 = 0,  /* PA9/PA10，蓝牙桥与命令行 */
     UART_ID_UART4 = 1,   /* PC10/PC11，X42S 自动收发 RS485 */
     UART_ID_USART3 = 2,  /* PD8/PD9，K230 */
-    UART_ID_COUNT = 3
+    UART_ID_USART2 = 3,  /* PD5=TX / PD6=RX, ADL615H scan engine */
+    UART_ID_COUNT = 4
 } uart_id_t;
 
 #define CONSOLE_UART UART_ID_USART1
 #define K230_UART UART_ID_USART3
 #define ZDT_UART UART_ID_UART4
+#define SCAN_UART UART_ID_USART2
 
 /** 初始化引脚、波特率和接收环形缓冲。 */
 void uart_init(uart_id_t id, uint32_t baud);
