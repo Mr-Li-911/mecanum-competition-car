@@ -2,11 +2,11 @@
  * nav.h -- 绝对坐标导航与固定路径
  *
  * 世界坐标系（右手系）：
- *   x+ = 上电时的车头方向
- *   y+ = 上电时的车左侧
+ *   x+ = 清零时的车头方向
+ *   y+ = 清零时的车左侧
  *   θ+ = 逆时针（左转），单位 0.1°
  *
- * 位姿来自编码器里程计积分，精度取决于标定系数 KX/KY/KW。
+ * 位姿仅来自标定后的 IMU，KX/KY/KW 只用于速度规划。
  */
 #ifndef NAV_H
 #define NAV_H
@@ -54,10 +54,6 @@ uint8_t nav_path_index(void);
 uint8_t nav_path_completed(void);
 bool nav_path_get(uint8_t i, int32_t *x_mm, int32_t *y_mm, int32_t *deg10, uint32_t *dwell_ms);
 void nav_run_path(void);
-
-/** 段间停留时间（ms），默认 2000 */
-void nav_set_dwell(uint32_t ms);
-uint32_t nav_get_dwell(void);
 
 /** 上次单点/路径执行的最终误差（mm / 0.1°），供精度验证 */
 void nav_get_last_error(int32_t *err_mm, int32_t *err_deg10);

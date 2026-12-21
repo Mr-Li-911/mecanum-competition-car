@@ -13,10 +13,3 @@ async def send_chunked(client, uuid_rx, cmd, wait=0.4):
         await client.write_gatt_char(uuid_rx, data[i:i + CHUNK], response=False)
         await asyncio.sleep(CHUNK_GAP)
     await asyncio.sleep(wait)
-
-
-async def send_raw_chunked(client, uuid_rx, data, wait=0.4):
-    for i in range(0, len(data), CHUNK):
-        await client.write_gatt_char(uuid_rx, data[i:i + CHUNK], response=False)
-        await asyncio.sleep(CHUNK_GAP)
-    await asyncio.sleep(wait)

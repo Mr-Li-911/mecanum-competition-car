@@ -1,73 +1,50 @@
 #include "imu_mount.h"
 #include <assert.h>
-#include <stdlib.h>
 #include <stdio.h>
+#include <stdlib.h>
 
-static void check(int16_t ax, int16_t ay, int16_t az, int16_t gx, int16_t gy, int16_t gz)
+static void check_fit(int16_t ax, int16_t ay, int16_t az, int16_t gx, int16_t gy, int16_t gz)
 {
-    int16_t axes[] = {ax,ay,az,30,-20,90};
-    int32_t up[3], bias[3];
+    const int16_t sample[6] = {ax, ay, az, gx, gy, gz};
     imu_samples_t samples = {0};
-    for (int i=0; i<IMU_CAL_SAMPLES; i++) imu_samples_add(&samples,axes);
-    assert(imu_mount_fit(&samples,up,bias));
-    assert(imu_mount_yaw(axes+3,up,bias)==0);
-    int16_t left[] = {30+gx,-20+gy,90+gz};
-    int16_t right[] = {30-gx,-20-gy,90-gz};
-    assert(abs(imu_mount_yaw(left,up,bias)-6550)<=2);
-    assert(abs(imu_mount_yaw(right,up,bias)+6550)<=2);
-    samples.high[4]+=120;
-    assert(!imu_mount_fit(&samples,up,bias));
-}
-static void check_flat_mount(void)
-{
-    /* Measured level means, with small deterministic Z gyro noise. */
-    int16_t a[6] = {-11181,-9925,-10792,832,648,52};
-    int32_t up[3], bias[3];
-    imu_samples_t s = {0};
-    for (int i=0; i<IMU_CAL_SAMPLES; i++) {
-        a[5] = i%2 ? 54 : 50;
-        imu_samples_add(&s,a);
+    for (int i = 0; i < IMU_CAL_SAMPLES; i++) {
+        imu_samples_add(&samples, sample);
     }
-    assert(!imu_mount_fit(&s,up,bias));
-    assert(!imu_mount_fit_z(&s,0,up,bias));
-    assert(!imu_mount_fit_z(&s,-2,up,bias));
-    assert(imu_mount_fit_z(&s,-1,up,bias));
-    assert(up[0]==0 && up[1]==0 && up[2]==-16384);
-    assert(bias[0]==0 && bias[1]==0 && bias[2]==52);
-    int16_t g[3]={-3500,7200,52};
-    assert(imu_mount_yaw(g,up,bias)==0);
-    g[2] = 52-5895;
-    assert(imu_mount_yaw(g,up,bias)==5895);
-    g[2] = 52+5895;
-    assert(imu_mount_yaw(g,up,bias)==-5895);
-    assert(imu_mount_fit_z(&s,1,up,bias));
-    assert(imu_mount_yaw(g,up,bias)==5895);
-    imu_samples_t bad = s;
-    bad.count--;
-    assert(!imu_mount_fit_z(&bad,-1,up,bias));
-    bad = s; bad.high[5]=bad.low[5]=52;
-    assert(!imu_mount_fit_z(&bad,-1,up,bias));
-    bad = s; bad.high[1]+=801;
-    /* Fixed-axis calibration ignores the accelerometer, so accel swing cannot block it. */
-    assert(imu_mount_fit_z(&bad,-1,up,bias));
-    bad = s; bad.high[5]+=101;
-    assert(!imu_mount_fit_z(&bad,-1,up,bias));
-    bad = s; bad.low[5]-=101;
-    assert(!imu_mount_fit_z(&bad,-1,up,bias));
-    bad = s; bad.sum[5]=-261*IMU_CAL_SAMPLES;
-    assert(!imu_mount_fit_z(&bad,-1,up,bias));
-    bad.sum[5]=-53*IMU_CAL_SAMPLES+1;
-    assert(imu_mount_fit_z(&bad,-1,up,bias) && bias[2]==-53);
+    int32_t up[3], bias[3];
+    assert(imu_mount_fit(&samples, up, bias));
+    assert(bias[0] == gx && bias[1] == gy && bias[2] == gz);
+    assert(llabs((long)up[0] * up[0] + (long)up[1] * up[1] + (long)up[2] * up[2] -
+                 16384L * 16384L) < 200000L);
 }
 
 int main(void)
 {
-    check_flat_mount();
-    check(0,0,-8192,0,0,-6550);
-    check(8192,0,0,6550,0,0);
-    check(0,5793,5793,0,4632,4632);
-    imu_samples_t s = {0}; int32_t up[3], bias[3];
-    assert(!imu_mount_fit(&s,up,bias));
-    s.count = IMU_CAL_SAMPLES; assert(!imu_mount_fit(&s,up,bias));
-    puts("PASS: gravity and fixed Z mounts, yaw polarity, biases, frozen and disturbed samples");
+    check_fit(0, 0, -8192, 0, 0, -65);
+    check_fit(8192, 0, 0, 65, 0, 0);
+    check_fit(0, 5793, 5793, 0, 46, 46);
+
+    /* Installed side mount: static offsets above the old 260-count limit. */
+    int16_t side[6] = {-8172, 64, -409, -561, 343, 94};
+    imu_samples_t samples = {0};
+    for (int i = 0; i < IMU_CAL_SAMPLES; i++) {
+        side[0] = (int16_t)(-8172 + ((i & 1) ? 3 : -3));
+        side[4] = (int16_t)(343 + ((i & 1) ? 1 : -1));
+        imu_samples_add(&samples, side);
+    }
+    int32_t up[3], bias[3];
+    assert(imu_mount_fit(&samples, up, bias));
+    assert(bias[0] == -561 && bias[1] == 343 && bias[2] == 94);
+
+    imu_samples_t disturbed = samples;
+    disturbed.high[5] += 120;
+    assert(!imu_mount_fit(&disturbed, up, bias));
+    imu_samples_t over = samples;
+    over.sum[3] = (IMU_GYRO_BIAS_LIMIT + 1) * IMU_CAL_SAMPLES;
+    assert(!imu_mount_fit(&over, up, bias));
+
+    imu_samples_t empty = {0};
+    assert(!imu_mount_fit(&empty, up, bias));
+    empty.count = IMU_CAL_SAMPLES; /* count without samples: frozen / invalid */
+    assert(!imu_mount_fit(&empty, up, bias));
+    puts("PASS: gravity fit, installed bias, stillness, range and incomplete samples");
 }

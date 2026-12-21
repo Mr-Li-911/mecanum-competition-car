@@ -172,24 +172,31 @@ void EXTI3_IRQHandler(void)
 /* ============================================================================
  * 周期采样
  * ==========================================================================*/
+static int32_t read_delta(uint8_t i, bool consume)
+{
+    encoder_ctx_t *e = &s_e[i];
+    int32_t delta;
+    if (e->tim != NULL) {
+        uint16_t count = (uint16_t)e->tim->CNT;
+        delta = (int16_t)(uint16_t)(count - (uint16_t)e->last);
+        if (consume) e->last = count;
+    } else {
+        int32_t count = s_exti_count;
+        delta = (int32_t)((uint32_t)count - (uint32_t)e->last32);
+        if (consume) e->last32 = count;
+    }
+    return delta * s_enc_sign[i];
+}
+
+int32_t encoder_pending_delta(uint8_t idx)
+{
+    return idx < ENCODER_COUNT ? read_delta(idx, false) : 0;
+}
+
 void encoder_poll(uint32_t ms)
 {
     for (uint8_t i = 0U; i < ENCODER_COUNT; i++) {
-        int32_t delta;
-
-        if (s_e[i].tim != NULL) {
-            /* 硬件定时器通道：按 16 位处理回绕 */
-            uint16_t now = (uint16_t)(s_e[i].tim->CNT & 0xFFFFU);
-            delta = (int32_t)(int16_t)(uint16_t)(now - (uint16_t)s_e[i].last);
-            s_e[i].last = now;
-        } else {
-            /* 软件解码通道（编码器3） */
-            int32_t now = s_exti_count;
-            delta = now - s_e[i].last32;
-            s_e[i].last32 = now;
-        }
-
-        delta *= s_enc_sign[i];
+        int32_t delta = read_delta(i, true);
         s_e[i].accum += delta;
         s_e[i].rpm = (int32_t)((int64_t)delta * 60000 / ((int64_t)ENCODER_CPR * ms));
 

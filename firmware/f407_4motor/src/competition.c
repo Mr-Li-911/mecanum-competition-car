@@ -6,7 +6,15 @@
 static char code[TASK_LENGTH+1];
 static task_code_t task;
 static bool waiting;
-static uint32_t ticket, started;
+static uint32_t ticket, started, last_sent;
+
+enum { SCAN_TIMEOUT_MS = 10000, SCAN_RETRY_MS = 2000 };
+
+static void send_scan_request(void)
+{
+    log_printf("\r\n@SCAN %08lX\r\n",(unsigned long)ticket);
+    last_sent=millis();
+}
 
 bool competition_action(const task_code_t *plan, unsigned index, action_t *out)
 {
@@ -26,20 +34,26 @@ bool competition_action(const task_code_t *plan, unsigned index, action_t *out)
     return true;
 }
 
-static bool active(void)
+bool competition_scan_pending(void)
 {
-    if (waiting && millis()-started>=8500U) waiting=false;
+    if (!waiting) return false;
+    uint32_t now=millis();
+    if (now-started>=SCAN_TIMEOUT_MS) {
+        waiting=false;
+        return false;
+    }
+    if (now-last_sent>=SCAN_RETRY_MS) send_scan_request();
     return waiting;
 }
 
 bool competition_scan(void)
 {
-    if (active()) return false;
+    if (competition_scan_pending()) return false;
     code[0]=0;
     waiting=true;
-    started=millis();
+    started=last_sent=millis();
     ticket+=started+1;
-    log_printf("\r\n@SCAN %08lX\r\n",(unsigned long)ticket);
+    send_scan_request();
     return true;
 }
 
@@ -58,7 +72,7 @@ bool competition_get_task(task_code_t *out)
 
 void competition_receive(const char *line)
 {
-    if (!active() || !scan_reply_parse(line,ticket,&task)) {
+    if (!competition_scan_pending() || !scan_reply_parse(line,ticket,&task)) {
         log_printf("[QR] REJECT\r\n");
         return;
     }
@@ -71,7 +85,7 @@ void competition_receive(const char *line)
 void competition_report(void)
 {
     if (!code[0]) {
-        log_printf("[QR] %s\r\n",active()?"WAIT":"NO_CODE");
+        log_printf("[QR] %s\r\n",competition_scan_pending()?"WAIT":"NO_CODE");
         return;
     }
     log_printf("[QR] %s\r\n",code);

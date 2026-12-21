@@ -1,6 +1,6 @@
 #include "bridge.h"
-#include "task_code.h"
-#include "quirc.h"
+#include "logstore.h"
+#include "qr_decode.h"
 #include <stdio.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -11,18 +11,25 @@
 #include "freertos/queue.h"
 
 static QueueHandle_t requests;
-static struct quirc_code qr;
-static struct quirc_data payload;
 static struct quirc *decoder;
 static atomic_int camera_state;
 static atomic_uint frames;
 static atomic_bool streaming;
+static atomic_bool scan_active;
+static atomic_uint active_ticket;
 static uint32_t stream_seq;
-#define SNAPSHOT_REQUEST UINT32_MAX
-#define STREAM_WAKE_REQUEST (UINT32_MAX-1U)
+typedef struct {
+    enum { SCAN_TASK, SNAPSHOT, STREAM_WAKE } kind;
+    uint32_t ticket;
+} camera_request_t;
 #define PREVIEW_W 160U
 #define PREVIEW_H 120U
 static uint8_t preview_pixels[PREVIEW_W*PREVIEW_H];
+
+static unsigned long stamp_ms(void)
+{
+    return (unsigned long)(xTaskGetTickCount()*portTICK_PERIOD_MS);
+}
 
 static void put_u16le(uint8_t *p,uint16_t v)
 {
@@ -33,16 +40,19 @@ static void put_u32le(uint8_t *p,uint32_t v)
     p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8); p[2]=(uint8_t)(v>>16); p[3]=(uint8_t)(v>>24);
 }
 
-/* 2x2 average QVGA grayscale to a 160x120 focusing preview; returns rolling checksum. */
+/* 4x4 average VGA grayscale to a 160x120 focusing preview; returns rolling checksum. */
 static uint32_t make_preview(const camera_fb_t *fb)
 {
     uint32_t sum=0;
     size_t k=0;
     for (unsigned y=0;y<PREVIEW_H;y++) {
-        const uint8_t *r0=fb->buf+(2U*y)*320U;
-        const uint8_t *r1=r0+320U;
         for (unsigned x=0;x<PREVIEW_W;x++) {
-            uint8_t v=(uint8_t)(((unsigned)r0[2U*x]+r0[2U*x+1U]+r1[2U*x]+r1[2U*x+1U]+2U)>>2);
+            unsigned block=0;
+            for (unsigned dy=0;dy<4U;dy++) {
+                const uint8_t *row=fb->buf+(4U*y+dy)*QR_WIDTH;
+                for (unsigned dx=0;dx<4U;dx++) block+=row[4U*x+dx];
+            }
+            uint8_t v=(uint8_t)((block+8U)>>4);
             preview_pixels[k++]=v;
             sum=(sum<<5)-sum+v;
         }
@@ -53,12 +63,12 @@ static uint32_t make_preview(const camera_fb_t *fb)
 /* One 160x120 preview frame for focusing over the USB-UART:
  * 24-byte little-endian header "CAM1", u16 w, u16 h, u32 seq, u32 ms,
  * u32 payload_len, u32 rolling checksum; then GRAY8 rows. Each output pixel
- * is the 2x2 average of the original QVGA grayscale frame. */
+ * is the 4x4 average of the original VGA grayscale frame. */
 static void stream_preview_once(void)
 {
     camera_fb_t *fb=esp_camera_fb_get();
-    bool valid=fb && fb->format==PIXFORMAT_GRAYSCALE && fb->width==320 &&
-               fb->height==240 && fb->len==320U*240U;
+    bool valid=fb && fb->format==PIXFORMAT_GRAYSCALE && fb->width==QR_WIDTH &&
+               fb->height==QR_HEIGHT && fb->len==QR_WIDTH*QR_HEIGHT;
     if (!valid) {
         camera_state=3;
         if (fb) esp_camera_fb_return(fb);
@@ -98,53 +108,45 @@ static bool camera_start(void)
         .pin_d0=11, .pin_d1=9, .pin_d2=8, .pin_d3=10,
         .pin_d4=12, .pin_d5=18, .pin_d6=17, .pin_d7=16,
         .pin_vsync=1, .pin_href=2, .pin_pclk=13,
-        .pixel_format=PIXFORMAT_GRAYSCALE, .frame_size=FRAMESIZE_QVGA,
+        .pixel_format=PIXFORMAT_GRAYSCALE, .frame_size=FRAMESIZE_VGA,
         .fb_count=1, .fb_location=CAMERA_FB_IN_PSRAM, .grab_mode=CAMERA_GRAB_WHEN_EMPTY
     };
-    decoder=quirc_new();
-    return decoder && quirc_resize(decoder,320,240)==0 && esp_camera_init(&camera)==ESP_OK;
+    if (!decoder) decoder=quirc_new();
+    if (!decoder || quirc_resize(decoder,QR_WIDTH,QR_HEIGHT)!=0) return false;
+
+    for (unsigned attempt=1; attempt<=5U; ++attempt) {
+        esp_err_t err=esp_camera_init(&camera);
+        if (err==ESP_OK) return true;
+        logstore_printf("camera init failed attempt=%u err=0x%x", attempt, (unsigned)err);
+        esp_camera_deinit();
+        vTaskDelay(pdMS_TO_TICKS(300));
+    }
+    return false;
 }
 
 static bool read_frame(char *out)
 {
     camera_fb_t *fb=esp_camera_fb_get();
     if (!fb) { camera_state=3; return false; }
-    bool valid=fb->format==PIXFORMAT_GRAYSCALE && fb->width==320 &&
-               fb->height==240 && fb->len==320*240;
+    bool valid=fb->format==PIXFORMAT_GRAYSCALE && fb->width==QR_WIDTH &&
+               fb->height==QR_HEIGHT && fb->len==QR_WIDTH*QR_HEIGHT;
     camera_state=valid?2:3;
     if (valid) frames++;
-    if (valid) memcpy(quirc_begin(decoder,NULL,NULL),fb->buf,fb->len);
+    bool found = valid && qr_decode_frame(decoder, fb->buf, out);
     esp_camera_fb_return(fb);
-    if (!valid) return false;
-    quirc_end(decoder);
-    bool found=false;
-    for (int i=0; i<quirc_count(decoder); i++) {
-        quirc_extract(decoder,i,&qr);
-        if (quirc_decode(&qr,&payload)) {
-            quirc_flip(&qr);
-            if (quirc_decode(&qr,&payload)) continue;
-        }
-        const char *p=(const char *)payload.payload;
-        if (!task_parse(p,payload.payload_len,NULL)) continue;
-        if (found && memcmp(out,p,TASK_LENGTH)) return false;
-        memcpy(out,p,TASK_LENGTH);
-        out[TASK_LENGTH]=0;
-        found=true;
-    }
     return found;
 }
 
 static void scan_task(void *unused)
 {
-    if (!camera_start()) {
+    while (!camera_start()) {
         camera_state=1;
-        puts("QR camera init failed");
-        vTaskDelete(NULL);
-        return;
+        logstore_printf("camera retry cycle failed; retrying");
+        vTaskDelay(pdMS_TO_TICKS(1000));
     }
     camera_fb_t *probe=esp_camera_fb_get();
-    camera_state=probe && probe->format==PIXFORMAT_GRAYSCALE && probe->width==320 &&
-                 probe->height==240 && probe->len==320*240 ? 2 : 3;
+    camera_state=probe && probe->format==PIXFORMAT_GRAYSCALE && probe->width==QR_WIDTH &&
+                 probe->height==QR_HEIGHT && probe->len==QR_WIDTH*QR_HEIGHT ? 2 : 3;
     if (camera_state==2) frames++;
     if (probe) esp_camera_fb_return(probe);
     for (;;) {
@@ -152,13 +154,18 @@ static void scan_task(void *unused)
             stream_preview_once();
             continue;
         }
-        uint32_t id;
-        if (xQueueReceive(requests,&id,pdMS_TO_TICKS(20U))!=pdTRUE) continue;
-        if (id==STREAM_WAKE_REQUEST) continue;
-        if (id==SNAPSHOT_REQUEST) {
+        camera_request_t request;
+        if (xQueueReceive(requests,&request,pdMS_TO_TICKS(20U))!=pdTRUE) continue;
+        if (request.kind==STREAM_WAKE) continue;
+        if (request.kind==SCAN_TASK) {
+            atomic_store(&active_ticket,request.ticket);
+            atomic_store(&scan_active,true);
+            logstore_printf("[%lu] scan %08lX begin", stamp_ms(), (unsigned long)request.ticket);
+        }
+        if (request.kind==SNAPSHOT) {
             camera_fb_t *fb=esp_camera_fb_get();
-            bool valid=fb && fb->format==PIXFORMAT_GRAYSCALE && fb->width==320 &&
-                       fb->height==240 && fb->len==320*240;
+            bool valid=fb && fb->format==PIXFORMAT_GRAYSCALE && fb->width==QR_WIDTH &&
+                       fb->height==QR_HEIGHT && fb->len==QR_WIDTH*QR_HEIGHT;
             if (!fb) camera_state=3;
             else if (!valid) camera_state=3;
             else camera_state=2;
@@ -190,19 +197,23 @@ static void scan_task(void *unused)
         while (xTaskGetTickCount()-start < pdMS_TO_TICKS(7000) && !atomic_load(&streaming)) {
             if (uxQueueMessagesWaiting(requests)) break;
             if (!read_frame(now)) last[0]=0;
-            else if (!strcmp(last,now) && scan_reply_format(line,id,now)) {
+            else if (!strcmp(last,now) && scan_reply_format(line,request.ticket,now)) {
+                if (uxQueueMessagesWaiting(requests) || xTaskGetTickCount()-start >= pdMS_TO_TICKS(7000)) break;
                 line[33]='\n';
                 uart_write_bytes(UART_NUM_1,line,34);
+                line[33]=0;
+                logstore_printf("[%lu] %s", stamp_ms(), line);
                 break;
             } else memcpy(last,now,sizeof(last));
             vTaskDelay(pdMS_TO_TICKS(10));
         }
+        atomic_store(&scan_active,false);
     }
 }
 
 void scanner_start(void)
 {
-    requests=xQueueCreate(1,sizeof(uint32_t));
+    requests=xQueueCreate(1,sizeof(camera_request_t));
     if (!requests || xTaskCreate(scan_task,"qr",24576,NULL,3,NULL)!=pdPASS) {
         camera_state=1;
         puts("QR scanner task unavailable");
@@ -210,18 +221,21 @@ void scanner_start(void)
 }
 void scanner_request(uint32_t id)
 {
-    if (requests) xQueueOverwrite(requests,&id);
+    if (atomic_load(&scan_active) && atomic_load(&active_ticket)==id) return;
+    atomic_store(&streaming,false);
+    camera_request_t request = { .kind = SCAN_TASK, .ticket = id };
+    if (requests) xQueueOverwrite(requests,&request);
 }
 void scanner_snapshot_request(void)
 {
-    uint32_t id=SNAPSHOT_REQUEST;
-    if (requests) xQueueOverwrite(requests,&id);
+    camera_request_t request = { .kind = SNAPSHOT };
+    if (requests) xQueueSend(requests,&request,0);
 }
 void scanner_stream_set(bool enable)
 {
     atomic_store(&streaming,enable);
     if (enable && requests) {
-        uint32_t id=STREAM_WAKE_REQUEST;
-        xQueueOverwrite(requests,&id);
+        camera_request_t request = { .kind = STREAM_WAKE };
+        xQueueSend(requests,&request,0);
     }
 }

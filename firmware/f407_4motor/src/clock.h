@@ -22,6 +22,8 @@ void delay_us(uint32_t us);
 uint32_t clock_sysclk_hz(void);
 uint32_t clock_apb1_hz(void);
 uint32_t clock_apb2_hz(void);
+uint32_t clock_cycles(void);
+uint32_t clock_cycles_to_us(uint32_t cycles);
 
 /** HSE 是否成功起振；false 表示已回退 HSI。 */
 bool clock_hse_ok(void);

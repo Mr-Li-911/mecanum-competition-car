@@ -10,7 +10,7 @@
  * 实测开环：占空比 800 -> 约 250 RPM，所以静态增益约 0.31 RPM/duty
  *
  * 抗积分饱和：I_MAX 按 Ki*I_MAX ≈ 满量程的一半折算
- * 死区：目标为 0 且误差小时直接停，避免嗡嗡抖动
+ * 目标为 0 时直接制动，减速期间禁止 PI 反向驱动
  */
 #include <stddef.h>
 
@@ -25,6 +25,7 @@
 #define I_LIMIT           3000     /* 积分限幅（配合 Ki=0.15 -> 最大贡献 450） */
 #define DEADZONE_RPM      3        /* 死区 ±3 RPM */
 #define OPENLOOP_DUTY_PER_RPM_X100  320   /* 开环换算：1 RPM ≈ 3.2 占空比 */
+#define START_BOOST_INTEGRAL 700   /* Ki=0.50: same 350 duty preload on all wheels */
 
 /* 遥测：供 SWD 读取 */
 volatile int32_t g_speed_target[4];
@@ -36,6 +37,7 @@ static speed_ctrl_t s_c[4];
 static int32_t s_kp_x100 = KP_DEFAULT_X100;
 static int32_t s_ki_x100 = KI_DEFAULT_X100;
 static bool    s_enabled = true;
+static bool    s_start_boost = false;
 
 static int32_t clamp32(int32_t v, int32_t lo, int32_t hi)
 {
@@ -58,6 +60,7 @@ void speed_ctrl_init(void)
     s_kp_x100 = KP_DEFAULT_X100;
     s_ki_x100 = KI_DEFAULT_X100;
     s_enabled = true;
+    s_start_boost = false;
     g_speed_loop_enabled = 1U;
     motor_stop_all();
 }
@@ -67,10 +70,23 @@ void speed_ctrl_set_target(uint8_t idx, int32_t rpm)
     if (idx >= 4U) {
         return;
     }
+    /* Shed stored drive effort as the outer loop reduces its speed limit. */
+    int32_t old=s_c[idx].target;
+    if (old == 0 && rpm != 0 && s_start_boost) {
+        /* Static friction differs per gearbox. Seed identical torque on every
+           wheel so the first PWM update breaks all four loose together. */
+        s_c[idx].integral = rpm > 0 ? START_BOOST_INTEGRAL : -START_BOOST_INTEGRAL;
+    }
+    if ((old>0 && rpm<old) || (old<0 && rpm>old)) {
+        if ((old>0)==(rpm>0)) s_c[idx].integral=s_c[idx].integral*rpm/old;
+        else s_c[idx].integral=0;
+    }
     s_c[idx].target = clamp32(rpm, -1000, 1000);
     g_speed_target[idx] = s_c[idx].target;
     if (s_c[idx].target == 0) {
-        s_c[idx].integral = 0;          /* 目标为 0 时清积分，避免停不下来 */
+        s_c[idx].integral = 0;
+        s_c[idx].duty = g_speed_duty[idx] = 0;
+        motor_brake(idx);
     }
 }
 
@@ -92,6 +108,13 @@ void speed_ctrl_update(uint32_t ms)
         s_c[i].actual = actual;
         g_speed_actual[i] = actual;
 
+        /* Never integrate negative speed error or apply reverse torque
+           to hold zero. Every stop, including link loss, latches both inputs high. */
+        if(!target) {
+            s_c[i].integral=s_c[i].duty=g_speed_duty[i]=0;
+            motor_brake(i);
+            continue;
+        }
         if (!s_enabled) {
             /* 开环：按比例换算 */
             duty = (target * OPENLOOP_DUTY_PER_RPM_X100) / 100;
@@ -104,15 +127,7 @@ void speed_ctrl_update(uint32_t ms)
         int32_t err = target - actual;
 
         /* 死区 */
-        if (target == 0) {
-            if (actual > -DEADZONE_RPM && actual < DEADZONE_RPM) {
-                s_c[i].integral = 0;
-                s_c[i].duty = 0;
-                motor_brake(i);       /* 正常停车：短接抱死，不是自由滑行 */
-                g_speed_duty[i] = 0;
-                continue;
-            }
-        } else if (err > -DEADZONE_RPM && err < DEADZONE_RPM) {
+        if (err > -DEADZONE_RPM && err < DEADZONE_RPM) {
             err = 0;
         }
 
@@ -123,6 +138,10 @@ void speed_ctrl_update(uint32_t ms)
         duty = (s_kp_x100 * err + s_ki_x100 * s_c[i].integral) / 100;
         duty = clamp32(duty, -MOTOR_DUTY_MAX, MOTOR_DUTY_MAX);
 
+        if ((target>0 && duty<0) || (target<0 && duty>0)) {
+            duty=0;
+            s_c[i].integral=0;
+        }
         s_c[i].duty = (int16_t)duty;
         motor_set_duty(i, s_c[i].duty);
         g_speed_duty[i] = s_c[i].duty;
@@ -136,6 +155,11 @@ void speed_ctrl_enable(bool enable)
     for (uint8_t i = 0U; i < 4U; i++) {
         s_c[i].integral = 0;
     }
+}
+
+void speed_ctrl_set_start_boost(bool enabled)
+{
+    s_start_boost = enabled;
 }
 
 bool speed_ctrl_is_enabled(void)

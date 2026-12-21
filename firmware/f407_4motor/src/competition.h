@@ -13,6 +13,7 @@ typedef struct {
 /* Logical plan only. No actuator can be started by a serial reply. */
 bool competition_action(const task_code_t *task, unsigned index, action_t *action);
 bool competition_scan(void);
+bool competition_scan_pending(void);
 void competition_cancel(void);
 void competition_receive(const char *line);
 void competition_report(void);

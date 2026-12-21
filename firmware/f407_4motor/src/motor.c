@@ -16,7 +16,7 @@
  *   反转：IN1 = 0，IN2 = PWM(占空比 d)
  *   释放：IN1 = 0，IN2 = 0（滑行）
  *   刹车：IN1 = 1，IN2 = 1
- *   正常停车统一使用刹车；motor_set_duty 低于死区仍为释放，便于控制环换向。
+ *   停车及零输出均使用短接制动。
  *
  * AT8236 真值表：
  *   IN1=H IN2=L -> 正转      IN1=L IN2=H -> 反转
@@ -139,12 +139,8 @@ void motor_set_duty(uint8_t idx, int16_t duty)
     int32_t mag = (duty >= 0) ? duty : -(int32_t)duty;
     uint32_t ccr = (m->arr * (uint32_t)mag) / (uint32_t)MOTOR_DUTY_MAX;
 
-    if (mag < MOTOR_DEADBAND) {
-        /* 停止：两路都 0 -> 滑行 */
-        set_ccr(m->tim, m->ch_in1, 0U);
-        set_ccr(m->tim, m->ch_in2, 0U);
-        m->duty = 0;
-        g_motor_duty[idx] = 0;
+    if (duty == 0 || mag < MOTOR_DEADBAND) {
+        motor_brake(idx);
         return;
     }
 
@@ -175,8 +171,8 @@ void motor_brake(uint8_t idx)
 {
     if (idx >= MOTOR_COUNT) return;
     motor_ctx_t *m = &s_m[idx];
-    set_ccr(m->tim, m->ch_in1, m->arr);   /* IN1=H */
-    set_ccr(m->tim, m->ch_in2, m->arr);   /* IN2=H -> 刹车 */
+    set_ccr(m->tim, m->ch_in1, m->arr+1U);   /* IN1=H */
+    set_ccr(m->tim, m->ch_in2, m->arr+1U);   /* IN2=H -> 刹车 */
     m->duty = 0;
     g_motor_duty[idx] = 0;
 }

@@ -17,12 +17,41 @@
 /* 初始化 I2C + MPU6050。返回 false 表示没检测到器件 */
 bool imu_init(void);
 
-/* 水平静置标定。z_sign=0 由重力确定竖直方向，平装时可显式指定 +1 或 -1。 */
-bool imu_calibrate(int z_sign);
+#include "inertial.h"
 
-/* 仅在读到本周期三轴陀螺数据时返回 true，delta_cd 为该周期的转角（0.01°）。 */
-bool imu_update(uint32_t dt_ms, int32_t *delta_cd);
+typedef struct {
+    bool sensor_ok;
+    bool heading_valid;
+    bool displacement_valid;
+    uint32_t sample_interval_ms;
+    inertial_fault_t first_fault;
+    uint32_t first_fault_ms;
+    uint32_t first_fault_interval_ms;
+    const char *first_fault_phase;
+    inertial_fault_t last_fault;
+    uint32_t last_fault_ms;
+    uint32_t fault_count;
+    uint32_t sample_duration_us;
+    uint32_t sample_duration_max_us;
+    uint32_t sample_duration_avg_us;
+    uint32_t sample_count;
+    uint32_t delayed_intervals;
+    uint32_t skipped_intervals;
+    bool recovered;
+} imu_health_t;
 
+/* Stage 0 level, 1 nose up, 2 level again or refresh bias on a known mount. */
+bool imu_setup(unsigned stage);
+/** Restore the saved mount and zero-rate bias when still on the calibrated level pose. */
+bool imu_restore_saved(void);
+void imu_set_mount(const mounting_t *mount);
+const mounting_t *imu_mount(void);
+const inertial_t *imu_data(void);
+void imu_poll(bool neutral);
+void imu_reset_pose(void);
+void imu_begin_leg(void);
+void imu_set_translation_inhibit(bool inhibited);
+bool imu_sample(int16_t axes[6]);
 /* 航向角，单位 0.01 度，累加值 */
 int32_t imu_yaw_cd(void);
 
@@ -34,24 +63,14 @@ int32_t imu_rate_d10(void);
 
 /* 是否可用 */
 bool imu_ok(void);
+bool imu_displacement_ok(void);
+const imu_health_t *imu_health(void);
+const char *imu_heading_fault_name(void);
+const char *imu_displacement_fault_name(void);
+void imu_set_motion_phase(const char *phase);
+const char *imu_motion_phase(void);
 
 /* 零点重置（不清零偏）*/
 void imu_zero_yaw(void);
-
-/* 原始加速度/温度，调试用 */
-bool imu_read_accel(int16_t *ax, int16_t *ay, int16_t *az);
-int16_t imu_temperature_c100(void);
-
-/** 读 WHO_AM_I，返回值；失败返回 -1 */
-int  imu_whoami(void);
-
-/** I2C 总线扫描：addr 0x08~0x77，返回找到的个数，found[] 填地址 */
-int  imu_i2c_scan(uint8_t *found, int max_n);
-
-/** 总线恢复（SCL 打 9 个时钟解开卡死） */
-void imu_i2c_recover(void);
-
-/** 最近一次失败原因：1=SB超时 2=ADDR NACK 3=TXE超时 4=BTF超时 */
-int  imu_i2c_last_error(void);
 
 #endif /* IMU_H */

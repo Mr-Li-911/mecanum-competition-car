@@ -40,3 +40,38 @@ int32_t profile_slew(float *rpm, float goal, uint32_t ms)
     *rpm += delta;
     return (int32_t)(*rpm + (*rpm >= 0 ? 0.5f : -0.5f));
 }
+/* Reserve one control cycle plus sensor and actuator delay; derate the
+ * nominal deceleration. Units match error (mm or tenths of degrees).
+ * Stop is irreversible for this leg, even if the estimate later drifts. */
+int32_t profile_approach(approach_t *plan,float remaining,float velocity,float scale,
+                         int cap,int crawl,unsigned ms,bool angular)
+{
+    if(scale<.01f) scale=.01f;
+    float speed=fmaxf(0,velocity);
+    /* Bench sensitivity sweep: 40..160 ms first-order speed response.
+       These are conservative model assumptions, not measured constants. */
+    float lag=ms*.001f+.160f;
+    float decel=fmaxf(1,profile_config.decel*scale*.40f);
+    /* Invert d = v * lag + v^2 / (2a) for the NEXT setpoint.
+       Reserve extra room if the measured speed exceeds that envelope. */
+    float reserve=angular?2.0f:.5f;
+    if (remaining<=reserve+speed*(ms*.001f+.110f)) {
+        plan->rpm=0;
+        plan->slowing=true;
+        return 0;
+    }
+    float delay_loss=decel*lag;
+    float allowed=sqrtf(delay_loss*delay_loss+2*decel*(remaining-reserve))-delay_loss;
+    if(speed>allowed) allowed=fmaxf(0,allowed-(speed-allowed)*.5f);
+    int limit=(int)(allowed/scale);
+    if(limit<crawl) limit=crawl;
+    if(limit<cap) cap=limit;
+    float prior=plan->rpm;
+    int32_t next=profile_step(&plan->rpm,remaining,scale,cap,crawl,ms);
+    if(plan->rpm<prior) plan->slowing=true;
+    if(plan->slowing && plan->rpm>prior) {
+        plan->rpm=prior;
+        return (int32_t)(prior+.5f);
+    }
+    return next;
+}

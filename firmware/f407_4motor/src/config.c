@@ -25,7 +25,7 @@
 static cfg_t s_cfg;
 
 /* ------------------------------------------------------------------ 工具 */
-static uint32_t calc_crc(const cfg_t *c, size_t n)
+static uint32_t calc_crc(const void *c, size_t n)
 {
     const uint8_t *p = (const uint8_t *)c;
 
@@ -49,6 +49,14 @@ static bool flash_unlock(void)
 static void flash_lock(void)
 {
     FLASH->CR |= FLASH_CR_LOCK;
+    /* The journal search reads the next free slot before programming it.
+     * Discard cached erased words before verifying the new contents. */
+    if (FLASH->ACR & FLASH_ACR_DCEN) {
+        FLASH->ACR &= ~FLASH_ACR_DCEN;
+        FLASH->ACR |= FLASH_ACR_DCRST;
+        FLASH->ACR &= ~FLASH_ACR_DCRST;
+        FLASH->ACR |= FLASH_ACR_DCEN;
+    }
 }
 
 static bool flash_wait(void)
@@ -95,6 +103,60 @@ static bool flash_program(uint32_t addr, const void *data, uint32_t len)
     return true;
 }
 
+/* Append only in unused sector 11 space. A motion gets a pending record
+ * before enable, then a new checkpoint after settling. Never fall back to
+ * an older position if the last write was interrupted. */
+typedef struct {
+    uint32_t tag;
+    lift_checkpoint_t point;
+    uint32_t crc;
+} lift_record_t;
+#define LIFT_TAG 0x3154464cU
+#define LIFT_BASE (CFG_FLASH_ADDR + 1024U)
+#define LIFT_SLOTS ((CFG_FLASH_SIZE - 1024U) / sizeof(lift_record_t))
+_Static_assert(sizeof(cfg_t) <= 1024U, "config overlaps lift records");
+static const lift_record_t *const lift_records = (const lift_record_t *)LIFT_BASE;
+
+static unsigned lift_used(void)
+{
+    unsigned low = 0, high = LIFT_SLOTS;
+    while (low < high) {
+        unsigned mid = low + (high - low) / 2;
+        if (lift_records[mid].tag == UINT32_MAX) high = mid;
+        else low = mid + 1;
+    }
+    return low;
+}
+
+bool config_lift_read(lift_checkpoint_t *out)
+{
+    unsigned used = lift_used();
+    if (!used) return false;
+    const lift_record_t *last = &lift_records[used - 1];
+    if (last->tag != LIFT_TAG ||
+        last->crc != calc_crc(last, offsetof(lift_record_t, crc))) return false;
+    *out = last->point;
+    return true;
+}
+
+bool config_lift_write(const lift_checkpoint_t *point)
+{
+    unsigned used = lift_used();
+    /* A pending marker always reserves space for the final checkpoint. */
+    if (used + (point ? 1U : 2U) > LIFT_SLOTS || !flash_unlock()) return false;
+    lift_record_t record = {0};
+    if (point) {
+        record.tag = LIFT_TAG;
+        record.point = *point;
+    }
+    record.crc = calc_crc(&record, offsetof(lift_record_t, crc));
+    __disable_irq();
+    bool ok = flash_program(LIFT_BASE + used * sizeof(record), &record, sizeof(record));
+    __enable_irq();
+    flash_lock();
+    return ok && !memcmp(&lift_records[used], &record, sizeof(record));
+}
+
 /* ------------------------------------------------------------------ 接口 */
 cfg_t *config_get(void)
 {
@@ -109,12 +171,16 @@ static void extension_defaults(void)
     s_cfg.wheel_ki100 = 50;
     memset(s_cfg.up_q14, 0, sizeof(s_cfg.up_q14));
     memset(s_cfg.gyro_bias, 0, sizeof(s_cfg.gyro_bias));
+    memset(&s_cfg.imu_cal, 0, sizeof(s_cfg.imu_cal));
     s_cfg.step_limit_ma = 0;
 }
 
 _Static_assert(offsetof(cfg_t, ext_version) == 280, "legacy Flash layout");
 
 _Static_assert(offsetof(cfg_t, servo) == 344, "v1.1 Flash layout");
+_Static_assert(sizeof(cfg_imu_t) == 48, "IMU calibration size");
+_Static_assert(offsetof(cfg_t, imu_cal) == offsetof(cfg_t, servo_crc) + sizeof(uint32_t),
+               "IMU calibration must append to the existing Flash prefix");
 
 static void servo_defaults(void)
 {
@@ -164,6 +230,9 @@ bool config_load(void)
     if (src->ext_version != 1 || src->ext_crc != calc_crc(src, offsetof(cfg_t, ext_crc)) ||
         !profile_valid(&src->profile)) extension_defaults();
     if (!servo_config_valid(src)) servo_defaults();
+    if (src->imu_cal.magic != CFG_IMU_MAGIC ||
+        src->imu_cal.crc != calc_crc(&src->imu_cal, offsetof(cfg_imu_t, crc)))
+        memset(&s_cfg.imu_cal, 0, sizeof(s_cfg.imu_cal));
     return true;
 }
 
@@ -175,14 +244,18 @@ bool config_save(void)
     s_cfg.ext_crc = calc_crc(&s_cfg, offsetof(cfg_t, ext_crc));
 
     s_cfg.servo_crc = calc_crc(&s_cfg, offsetof(cfg_t, servo_crc));
+    s_cfg.imu_cal.crc = calc_crc(&s_cfg.imu_cal, offsetof(cfg_imu_t, crc));
 
     /* 内容没变就不写，省 Flash 寿命 */
     const cfg_t *cur = (const cfg_t *)CFG_FLASH_ADDR;
-    if (cur->magic == CFG_MAGIC &&
+    if (lift_used() + 2U <= LIFT_SLOTS && cur->magic == CFG_MAGIC &&
         memcmp(cur, &s_cfg, sizeof(cfg_t)) == 0) {
         return true;
     }
 
+    lift_checkpoint_t checkpoint;
+    bool had_lift = lift_used() != 0U;
+    bool restore_lift = config_lift_read(&checkpoint);
     bool ok = false;
     if (!flash_unlock()) {
         return false;
@@ -193,5 +266,7 @@ bool config_save(void)
     }
     __enable_irq();
     flash_lock();
-    return ok && memcmp(cur, &s_cfg, sizeof(s_cfg)) == 0;
+    return ok && !memcmp(cur, &s_cfg, sizeof(s_cfg)) &&
+           (restore_lift ? config_lift_write(&checkpoint) :
+            (!had_lift || config_lift_write(NULL)));
 }

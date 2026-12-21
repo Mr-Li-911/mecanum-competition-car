@@ -1,4 +1,5 @@
 """Build for STM32F407ZGT6. Never connects to a board."""
+import argparse
 from pathlib import Path
 import os
 import shutil
@@ -11,13 +12,9 @@ CFLAGS = CPU + [
     "-ffunction-sections", "-fdata-sections", "-fno-common", "-DSTM32F407xx",
     "-Isrc", "-Icmsis/device", "-Icmsis/core",
 ]
-if os.environ.get("TRIAL_DIAG_WIDE") == "1":
-    # Temporary bench diagnostic only: keep lateral/heading/link/stall guards,
-    # widen translational overrun/terminal acceptance and the residual stall
-    # threshold; allow a slower diagnostic heartbeat because BLE can be >450ms.
-    CFLAGS += ["-DTRIAL_TRANSLATE_OVERRUN_MM=120", "-DTRIAL_TRANSLATE_DONE_MM=60",
-               "-DTRIAL_TRANSLATE_STALL_MM=60", "-DTRIAL_LINK_MS=1000U"]
-OUT = Path("build/f407_4motor")
+STAGE_DRIVERS = """chassis clock competition config encoder esp_reset imu imu_mount
+inertial k230 log motion motor panel profile servo servo_pwm speed_ctrl stepper
+syscalls task_code uart""".split()
 
 
 def run(tool, *args):
@@ -30,14 +27,38 @@ def run(tool, *args):
 
 
 if __name__ == "__main__":
-    (ROOT / "build/obj").mkdir(exist_ok=True, parents=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--full", action="store_true", help="Build the legacy full mission separately")
+    parser.add_argument("--skip-qr", action="store_true",
+                        help="Build the full mission with QR scan bypassed")
+    parser.add_argument("--raw-pick", action="store_true",
+                        help="Build the raw-area camera alignment and pick trainer")
+    args = parser.parse_args()
+    full = args.full or args.skip_qr or args.raw_pick
+    cflags = list(CFLAGS)
+    if args.skip_qr or args.raw_pick:
+        cflags.append("-DQR_SCAN_ENABLED=0")
+    if args.raw_pick:
+        cflags.append("-DRAW_PICK_TRAINING=1")
+    if args.raw_pick:
+        OUT = Path("build/raw_pick/f407_4motor")
+    elif full:
+        OUT = Path("build/full/f407_4motor")
+    else:
+        OUT = Path("build/f407_4motor")
+    obj_dir = OUT.parent / "obj"
+    (ROOT / obj_dir).mkdir(exist_ok=True, parents=True)
     objects = []
-    sources = sorted((ROOT / "src").glob("*.c"))
+    if full:
+        sources = sorted((ROOT / "src").glob("*.c"))
+    else:
+        sources = [ROOT / "src" / (name + ".c") for name in STAGE_DRIVERS]
+        sources.extend(sorted((ROOT / "stage1").glob("*.c")))
     sources.append(ROOT / "cmsis/device/startup_stm32f407xx.s")
     for src in sources:
-        obj = Path("build/obj") / (src.stem + ".o")
+        obj = obj_dir / (src.stem + ".o")
         flags = ["-x", "assembler-with-cpp"] if src.suffix == ".s" else []
-        run("gcc", *CFLAGS, *flags, "-c", src.relative_to(ROOT), "-o", obj)
+        run("gcc", *cflags, *flags, "-c", src.relative_to(ROOT), "-o", obj)
         objects.append(obj)
     elf = OUT.with_suffix(".elf")
     run("gcc", *objects, *CPU, "-O2", "-g", "-nostartfiles",

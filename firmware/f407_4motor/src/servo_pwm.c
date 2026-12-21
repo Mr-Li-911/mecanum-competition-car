@@ -25,7 +25,7 @@ void servo_pwm_write(uint8_t idx, uint16_t pulse_us)
     switch (idx) {
     case SERVO_GIMBAL:  TIM9->CCR1 = pulse_us; break;
     case SERVO_STAGE:   TIM11->CCR1 = pulse_us; break;
-    case SERVO_GRIPPER: TIM9->CCR2 = pulse_us; break;
+    case SERVO_GRIPPER: TIM12->CCR1 = pulse_us; break;
     }
 }
 
@@ -44,18 +44,17 @@ void servo_pwm_init(void)
 {
     RCC->AHB1ENR |= RCC_AHB1ENR_GPIOBEN | RCC_AHB1ENR_GPIOEEN;
     RCC->APB2ENR |= RCC_APB2ENR_TIM9EN | RCC_APB2ENR_TIM11EN;
+    RCC->APB1ENR |= RCC_APB1ENR_TIM12EN;
 
-    /* PE5 = TIM9_CH1 AF3, PB9 = TIM11_CH1 AF3, PE6 = TIM9_CH2 AF3. */
+    /* PE5 = TIM9_CH1 AF3, PB9 = TIM11_CH1 AF3, PB14 = TIM12_CH1 AF9. */
     gpio_af(GPIOE, 5U, 3U);
     gpio_af(GPIOB, 9U, 3U);
-    gpio_af(GPIOE, 6U, 3U);
+    gpio_af(GPIOB, 14U, 9U);
 
     timer_base_init(TIM9);
-    TIM9->CCMR1 = TIM_CCMR1_OC1PE | TIM_CCMR1_OC1M_2 | TIM_CCMR1_OC1M_1 |
-                  TIM_CCMR1_OC2PE | TIM_CCMR1_OC2M_2 | TIM_CCMR1_OC2M_1;
-    TIM9->CCER = TIM_CCER_CC1E | TIM_CCER_CC2E;
+    TIM9->CCMR1 = TIM_CCMR1_OC1PE | TIM_CCMR1_OC1M_2 | TIM_CCMR1_OC1M_1;
+    TIM9->CCER = TIM_CCER_CC1E;
     TIM9->CCR1 = 0U;
-    TIM9->CCR2 = 0U;
     TIM9->EGR = TIM_EGR_UG;
     TIM9->CR1 = TIM_CR1_ARPE | TIM_CR1_CEN;
 
@@ -65,4 +64,11 @@ void servo_pwm_init(void)
     TIM11->CCR1 = 0U;
     TIM11->EGR = TIM_EGR_UG;
     TIM11->CR1 = TIM_CR1_ARPE | TIM_CR1_CEN;
+
+    timer_base_init(TIM12);
+    TIM12->CCMR1 = TIM_CCMR1_OC1PE | TIM_CCMR1_OC1M_2 | TIM_CCMR1_OC1M_1;
+    TIM12->CCER = TIM_CCER_CC1E;
+    TIM12->CCR1 = 0U;
+    TIM12->EGR = TIM_EGR_UG;
+    TIM12->CR1 = TIM_CR1_ARPE | TIM_CR1_CEN;
 }

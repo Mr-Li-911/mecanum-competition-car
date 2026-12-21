@@ -13,7 +13,7 @@ void motor_init(void);
 /**
  * 设置某个电机的输出。
  * @param idx  0..3（对应电机 1..4）
- * @param duty -1000..+1000，正=正转，负=反转，低于死区=释放（滑行）
+ * @param duty -1000..+1000，正=正转，负=反转，零输出与低于死区时短接制动
  */
 void motor_set_duty(uint8_t idx, int16_t duty);
 

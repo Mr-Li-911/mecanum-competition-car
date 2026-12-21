@@ -13,19 +13,30 @@ typedef enum {
     ST_IDLE, ST_CONFIG, ST_LIMIT, ST_VERIFY_LIMIT, ST_STATUS, ST_CURRENT, ST_POSITION, ST_ENABLE,
     ST_MOVE, ST_MONITOR, ST_STOP, ST_DISABLE, ST_CHECK_OFF, ST_LATCHED,
     ST_RECOVER_STATUS, ST_RECOVER_POSITION,
-    ST_INFO_CFG, ST_INFO_HOME, ST_INFO_IO
+    ST_MARK, ST_RECHECK, ST_INFO_CFG, ST_INFO_HOME, ST_INFO_IO
 } phase_t;
 static phase_t phase;
 static const char *fault;
 static uint8_t tx[16], rx[64], tx_len, rx_len, expected;
 static bool waiting, running, reset_requested, energized;
+static bool startup_check;
 static uint32_t sent, delay_start, delay_ms_next, started, last_progress, timeout_ms;
 static int32_t pulses;
 static int64_t position, target, best_error;
 static int64_t start_position, settle_anchor, tolerance;
 static uint8_t settled;
+static bool in_band;
+static uint32_t band_start;
 static uint16_t speed, limit_ma, actual_ma;
 static uint8_t flags;
+/* Camera height deadband is +-0.5 mm: focus and framing do not care about a
+ * few tenths of a millimetre, and a wide band keeps the lift from chasing
+ * counts it cannot repeat. */
+enum { CAMERA_HEIGHT_100 = 27484, COUNTS_MM = 65536, PULSES_MM = 3200,
+       CAMERA_TOLERANCE = COUNTS_MM / 2, CAMERA_MAX_MA = 1000 };
+static bool camera_move, camera_ready, tracking_height, segment_done;
+static int64_t camera_position;
+static int32_t mark_height;
 /* A read-only telemetry frame may be dropped without invalidating motion.
  * Retry only these idempotent queries; never retry MOVE/ENABLE/LIMIT writes. */
 #define IO_RETRY_LIMIT   2U
@@ -76,9 +87,7 @@ static void request(uint8_t code, const uint8_t *data, uint8_t count, uint8_t re
     tx_len = 3+count;
     rx_len = 0;
     expected = reply_length;
-    zdt_link_tx_begin();
     uart_write(ZDT_UART, tx, tx_len);
-    zdt_link_tx_end();
     sent = millis();
     waiting = true;
 }
@@ -94,7 +103,7 @@ static void issue(void)
     case ST_LIMIT: request(0x45, (uint8_t[]){0x66,0,limit_ma>>8,limit_ma}, 4, 4); break;
     case ST_STATUS: case ST_CHECK_OFF: request(0x3a, NULL, 0, 4); break;
     case ST_CURRENT: request(0x27, NULL, 0, 5); break;
-    case ST_POSITION: request(0x36, NULL, 0, 8); break;
+    case ST_MARK: case ST_RECHECK: case ST_POSITION: request(0x36, NULL, 0, 8); break;
     case ST_ENABLE: case ST_DISABLE:
         request(0xf3, (uint8_t[]){0xab,phase==ST_ENABLE,0}, 3, 4); break;
     case ST_MOVE:
@@ -117,7 +126,8 @@ static void failed_reply(void)
         schedule(fault ? ST_LATCHED : ST_IDLE,0);
         return;
     }
-    if (phase==ST_STATUS || phase==ST_CURRENT || phase==ST_POSITION) {
+    if (phase==ST_STATUS || phase==ST_CURRENT || phase==ST_POSITION ||
+        phase==ST_MARK || phase==ST_RECHECK) {
         if (io_retry_count < IO_RETRY_LIMIT) {
             io_retry_count++;
             io_retries_total++;
@@ -148,11 +158,106 @@ static void failed_reply(void)
     trip("RS485_OR_ACK");
 }
 
+static void save_height(void)
+{
+    int64_t offset = camera_position - position;
+    if (position < INT32_MIN || position > INT32_MAX ||
+        offset < INT32_MIN || offset > INT32_MAX) {
+        trip("HEIGHT_RANGE");
+        return;
+    }
+    lift_checkpoint_t point = {(int32_t)position, (int32_t)offset};
+    if (!config_lift_write(&point)) {
+        trip("HEIGHT_FLASH");
+        return;
+    }
+    int64_t correction = (offset * 100 + (offset < 0 ? -32768 : 32768)) / COUNTS_MM;
+    log_printf("[STEP] height_100=%ld pos=%ld saved\r\n",
+               (long)(CAMERA_HEIGHT_100 + correction), (long)position);
+    camera_ready = camera_move && llabs(offset) <= CAMERA_TOLERANCE;
+    tracking_height = false;
+    schedule(ST_IDLE, 0);
+}
+
+/* Use the live position, including after a drive-only restart. A reset
+ * counter is meaningful only when the last shutdown was stationary and
+ * the self-locking screw has not been moved while power was off. */
+static bool prepare_segment(void)
+{
+    lift_checkpoint_t last;
+    if (!tracking_height) {
+        if (!config_lift_read(&last)) {
+            if (camera_move) {
+                log_printf("[STEP] 相机高度未标定，先执行 step mark <高度_0.01mm>\r\n");
+                trip("HEIGHT_UNSET");
+            }
+            return !camera_move;
+        }
+        if (llabs(position - last.position) <= CAMERA_TOLERANCE)
+            camera_position = (int64_t)last.position + last.offset;
+        else if (llabs(position) <= CAMERA_TOLERANCE)
+            camera_position = position + last.offset;
+        else {
+            trip("HEIGHT_UNKNOWN");
+            return false;
+        }
+    }
+    if (camera_move) {
+        int64_t delta = camera_position - position;
+        if (llabs(delta) <= CAMERA_TOLERANCE) {
+            if (tracking_height) save_height();
+            else {
+                camera_ready = true;
+                schedule(ST_IDLE, 0);
+            }
+            return false;
+        }
+        if (delta > 5LL * COUNTS_MM + CAMERA_TOLERANCE ||
+            delta < -(int64_t)CAMERA_HEIGHT_100 * COUNTS_MM / 100) {
+            trip("HEIGHT_RANGE");
+            return false;
+        }
+        /* Positive pulses lower the slide. The whole remaining travel goes out
+         * as one command; only the physical stroke bound above limits it. */
+        pulses = (int32_t)((delta * PULSES_MM + (delta > 0 ? 32768 : -32768)) / COUNTS_MM);
+        speed = STEPPER_DEFAULT_RPM;
+        timeout_ms = 2000U + (uint32_t)((uint64_t)labs(pulses)*90000U/(PULSES_MM*speed));
+        log_printf("[STEP] camera trim pulses=%ld\r\n", (long)pulses);
+    }
+    if (!tracking_height && !config_lift_write(NULL)) {
+        trip("HEIGHT_FLASH");
+        return false;
+    }
+    tracking_height = true;
+    return true;
+}
+
 static void handle_position(const uint8_t *p)
 {
     uint32_t mag = ((uint32_t)p[3]<<24) | ((uint32_t)p[4]<<16) | ((uint32_t)p[5]<<8) | p[6];
     position = p[2] ? -(int64_t)mag : (int64_t)mag;
+    if (phase == ST_MARK) {
+        camera_position = position + (int64_t)(mark_height - CAMERA_HEIGHT_100) * COUNTS_MM / 100;
+        save_height();
+        return;
+    }
+    if (phase == ST_RECHECK) {
+        if (llabs(target - position) > CAMERA_TOLERANCE) {
+            trip("HEIGHT_DRIFT");
+        } else if (camera_move && llabs(camera_position - position) > CAMERA_TOLERANCE) {
+            auto_resume_count = 0;
+            schedule(ST_CONFIG, 0);
+        } else {
+            save_height();
+        }
+        return;
+    }
     if (!running) {
+        if (tracking_height && !auto_resume_count && llabs(position - target) > CAMERA_TOLERANCE) {
+            trip("HEIGHT_DRIFT");
+            return;
+        }
+        if (!auto_resume_count && !prepare_segment()) return;
         start_position = position;
         target = position + (int64_t)pulses*65536/3200;
         best_error = llabs(target-position);
@@ -169,21 +274,33 @@ static void handle_position(const uint8_t *p)
     uint32_t now = millis();
     /* A 1-turn test settled 98 counts beyond target with reached set.
        Require three consecutive in-band readings with little motion.
-       Waiting for the samples must not extend the stall watchdog. */
-    if (!(flags & 2U) || error > tolerance) {
+       Waiting for the samples must not extend the stall watchdog. The driver
+       sometimes raises "reached" a few samples late, so an in-band slide that
+       stays motionless for 300 ms also counts as finished. */
+    if (error > tolerance) {
+        in_band = false;
         settled = 0;
-    } else if (!settled || llabs(position-settle_anchor) > 40) {
+    } else if (!in_band) {
+        in_band = true;
+        band_start = now;
+        settle_anchor = position;
+        settled = 1;
+    } else if (llabs(position-settle_anchor) > 40) {
+        band_start = now;
         settle_anchor = position;
         settled = 1;
     } else {
         ++settled;
     }
-    if (settled >= 3) {
+    if (settled >= 3 && ((flags & 2U) || (in_band && now - band_start >= 300U))) {
         running = false;
+        segment_done = true;
         schedule(ST_STOP, 0);
     } else if (now - started >= timeout_ms) {
         trip("MOVE_TIMEOUT");
-    } else if (now - last_progress >= 500U) {
+    } else if (now - last_progress >= 500U && error > tolerance) {
+        /* A slide that already sits within the settle band is finished, not
+         * stalled; the drive often reports "reached" a few samples late. */
         trip("NO_ENCODER_PROGRESS");
     } else {
         if (best_error-error >= 12) {
@@ -236,7 +353,8 @@ static void reply(const uint8_t *p)
     case ST_LIMIT: schedule(ST_VERIFY_LIMIT, 0); break;
     case ST_STATUS:
         flags = p[2];
-        if ((flags & 0xbcU) || (running && !(flags & 1U))) trip("DRIVER_FAULT_OR_LIMIT");
+        if ((flags & 0xbcU) || (running && !(flags & 1U)) ||
+            (camera_move && !running && (flags & 1U))) trip("DRIVER_FAULT_OR_LIMIT");
         else schedule(ST_CURRENT, 0);
         break;
     case ST_CURRENT:
@@ -244,7 +362,7 @@ static void reply(const uint8_t *p)
         if (actual_ma > limit_ma) trip("PHASE_OVERCURRENT");
         else schedule(ST_POSITION, 0);
         break;
-    case ST_POSITION:
+    case ST_MARK: case ST_RECHECK: case ST_POSITION:
         if (p[2] > 1) trip("BAD_POSITION");
         else handle_position(p);
         break;
@@ -258,8 +376,15 @@ static void reply(const uint8_t *p)
     case ST_CHECK_OFF:
         flags = p[2];
         if (flags == 0xE2 || flags == 0xEE) { failed_reply(); return; }
+        /* A separately powered drive can answer late. Only recover the initial
+         * missing confirmation, never a fault from an actual move. */
+        if (startup_check && fault && !strcmp(fault, "OFF_UNCONFIRMED")) {
+            if (flags & 0xbcU) fault = "DRIVER_FAULT_OR_LIMIT";
+            else if (!(flags & 1U)) fault = NULL;
+        }
         if ((flags & 0xbcU) && !fault) fault = "DRIVER_FAULT_OR_LIMIT";
         if (flags & 1U) { failed_reply(); return; }
+        startup_check = false;
         energized = false;
         if (reset_requested && !(flags & 0xbcU)) fault = NULL;
         reset_requested = false;
@@ -271,9 +396,10 @@ static void reply(const uint8_t *p)
             } else {
                 schedule(ST_LATCHED,0);
             }
-        } else {
-            schedule(ST_IDLE,0);
-        }
+        } else if (tracking_height && segment_done) {
+            segment_done = false;
+            schedule(ST_RECHECK, 100);
+        } else schedule(ST_IDLE,0);
         break;
     case ST_RECOVER_STATUS:
         flags = p[2];
@@ -301,12 +427,12 @@ static void reply(const uint8_t *p)
             fault=NULL;
             auto_resume_eligible=false;
             energized=false;
-            schedule(ST_IDLE,0);
+            schedule(tracking_height ? ST_RECHECK : ST_IDLE, 100);
             break;
         }
         if (!auto_resume_eligible || !fault || strcmp(fault,"RS485_OR_ACK") ||
             auto_resume_count>=AUTO_RESUME_MAX || (rem64!=0 && (rem64>0)!=(pulses>0)) ||
-            llabs(rem64)>llabs((int64_t)pulses) || llabs(rem64)>32000 ||
+            llabs(rem64)>llabs((int64_t)pulses) || llabs(rem64)>STEPPER_MAX_PULSES ||
             (rem64!=0 && llabs(rem64)<8)) {
             log_printf("[STEP] reconnect valid, remaining=%ld pulses not auto-resumed\r\n",(long)rem64);
             auto_resume_eligible=false;
@@ -371,14 +497,19 @@ void stepper_poll(void)
 void stepper_init(void)
 {
     uart_init(ZDT_UART, BOARD_UART_BAUD);
-    rs485_de_init();
+    startup_check = true;
     schedule(ST_STOP, 0);  /* Also covers an MCU-only reset while the drive is powered. */
     stepper_poll();
 }
 
+bool stepper_ready(void)
+{
+    return phase == ST_IDLE && !energized && !fault;
+}
+
 bool stepper_busy(void)
 {
-    return energized || (phase >= ST_CONFIG && phase <= ST_MONITOR) || phase>=ST_INFO_CFG;
+    return energized || (phase != ST_IDLE && phase != ST_LATCHED);
 }
 
 bool stepper_info(void)
@@ -388,11 +519,29 @@ bool stepper_info(void)
     return true;
 }
 
-bool stepper_move(int32_t requested, uint16_t rpm)
+bool stepper_mark_height(int32_t hundredths_mm)
+{
+    if (phase != ST_IDLE || fault || hundredths_mm < 0 || hundredths_mm > 27984) return false;
+    camera_ready = camera_move = tracking_height = segment_done = false;
+    mark_height = hundredths_mm;
+    io_retry_count = 0;
+    schedule(ST_MARK, 0);
+    return true;
+}
+
+bool stepper_camera_ready(void)
+{
+    return camera_ready && phase == ST_IDLE && !fault;
+}
+
+static bool begin_move(int32_t requested, uint16_t rpm, bool camera)
 {
     int32_t ma = config_get()->step_limit_ma;
-    if (phase != ST_IDLE || fault || ma < 1 || ma > 5000 || !rpm || rpm>120 ||
-        requested < -32000 || requested > 32000 || labs(requested) < 8) return false;
+    /* The calibrated camera lift has its own cap even on legacy configs. */
+    if (camera && (ma == 0 || ma > CAMERA_MAX_MA)) ma = CAMERA_MAX_MA;
+    if (phase != ST_IDLE || fault || ma < 1 || ma > 5000) return false;
+    camera_move = camera;
+    camera_ready = tracking_height = segment_done = false;
     limit_ma = (uint16_t)ma;
     pulses = requested; speed = rpm;
     io_retry_count = 0U;
@@ -404,8 +553,22 @@ bool stepper_move(int32_t requested, uint16_t rpm)
     return true;
 }
 
+bool stepper_prepare_camera(void)
+{
+    return begin_move(0, STEPPER_DEFAULT_RPM, true);
+}
+
+bool stepper_move(int32_t requested, uint16_t rpm)
+{
+    if (!rpm || rpm > STEPPER_DEFAULT_RPM || requested < -STEPPER_MAX_PULSES ||
+        requested > STEPPER_MAX_PULSES ||
+        labs(requested) < 8) return false;
+    return begin_move(requested, rpm, false);
+}
+
 void stepper_stop(void)
 {
+    camera_move = camera_ready = tracking_height = segment_done = false;
     running = false;
     auto_resume_eligible = false;
     schedule(ST_STOP, 0);
@@ -414,6 +577,7 @@ void stepper_stop(void)
 void stepper_reset(void)
 {
     if (stepper_busy()) return;
+    camera_move = camera_ready = tracking_height = segment_done = false;
     auto_resume_eligible = false;
     auto_resume_count = 0U;
     reset_requested = true;
@@ -425,7 +589,7 @@ void stepper_report(void)
     static const char *const names[] = {"idle","config","limit","verify_limit","status","current",
         "position","enable","move","monitor","stop","disable","check_off","latched",
         "recover_status","recover_position",
-        "read_cfg","read_home","read_io"};
+        "mark","recheck","read_cfg","read_home","read_io"};
     log_printf("[STEP] state=%s busy=%u fault=%s flags=0x%02X current=%u mA limit=%ld effective=%u mA pos=%ld raw start=%ld target=%ld retries=%lu auto=%u\r\n",
         names[phase], (unsigned)stepper_busy(), fault ? fault : "none", flags, actual_ma,
         (long)config_get()->step_limit_ma, limit_ma, (long)position, (long)start_position, (long)target,
