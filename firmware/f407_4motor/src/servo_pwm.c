@@ -76,7 +76,7 @@ void servo_pwm_init(void)
     TIM11->CR1 = TIM_CR1_ARPE | TIM_CR1_CEN;
 
     /* Gripper servo: PB14 / TIM12_CH1. */
-    timer_base_init(TIM12);
+    timer_base_init_apb1(TIM12);
     TIM12->CCMR1 = TIM_CCMR1_OC1PE | TIM_CCMR1_OC1M_2 | TIM_CCMR1_OC1M_1;
     TIM12->CCER = TIM_CCER_CC1E;
     TIM12->CCR1 = 0U;

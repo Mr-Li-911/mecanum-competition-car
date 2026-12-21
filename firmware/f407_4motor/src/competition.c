@@ -8,10 +8,10 @@
 static char code[TASK_LENGTH+1];
 static task_code_t task;
 static bool waiting;
-static uint32_t ticket, started, last_sent;
+static uint32_t ticket, started;
 
 /* ADL615H: 30 s window, triggered by TRIG, no active request. */
-enum { SCAN_TIMEOUT_MS = 30000U, SCAN_RETRY_MS = 2000U };
+enum { SCAN_TIMEOUT_MS = 30000U };
 
 bool competition_action(const task_code_t *plan, unsigned index, action_t *out)
 {
