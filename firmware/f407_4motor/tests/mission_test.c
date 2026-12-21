@@ -474,7 +474,7 @@ static void test_route_leg3_is_920_mm(void)
 }
 
 #if RAW_PICK_TRAINING
-static void test_raw_training_starts_camera_without_route_or_height(void)
+static void test_raw_training_resets_camera_height_before_alignment(void)
 {
     reset_fixture();
     phase = PHASE_START_GIMBAL_WAIT;
@@ -485,10 +485,17 @@ static void test_raw_training_starts_camera_without_route_or_height(void)
     assert(k230_request_count == 0);
 
     poll_start(START_GIMBAL_SETTLE_MS, true);
+    assert(phase == PHASE_START_STEPPER);
+    assert(k230_request_count == 0);
+    assert(center_move_count == 0);
+
+    poll_start(START_GIMBAL_SETTLE_MS + 1U, true);
+    assert(phase == PHASE_START_STEPPER_WAIT);
+    assert(fake_stepper_camera_ready);
+
+    poll_start(START_GIMBAL_SETTLE_MS + 2U, true);
     assert(phase == PHASE_ROUTE_ALIGN);
     assert(k230_request_count == 1);
-    assert(center_move_count == 0);
-    assert(!fake_stepper_busy);
 }
 
 static void test_raw_training_waits_indefinitely_for_first_target(void)
@@ -640,19 +647,13 @@ static void test_button_presses_gimbal_180_first(void)
     poll_start(phase_at + START_GIMBAL_SETTLE_MS - 1U, true);
     assert(phase == PHASE_START_GIMBAL_WAIT);
     poll_start(phase_at + START_GIMBAL_SETTLE_MS, true);
-#if RAW_PICK_TRAINING
-    assert(phase == PHASE_ROUTE_ALIGN);
-#else
     assert(phase == PHASE_START_STEPPER);
-#endif
     assert(camera_light_on);
     assert(fake_stage_angle == -1);
     assert(fake_gripper_angle == -1);
 
-#if !RAW_PICK_TRAINING
     poll_start(phase_at + 1U, true);
     assert(phase == PHASE_START_STEPPER_WAIT);
-#endif
 }
 
 static void test_power_on_support_pose_defers_gimbal_and_stepper(void)
@@ -838,7 +839,7 @@ int main(void)
     test_qr_bypass_joins_post_scan_route();
 #endif
 #if RAW_PICK_TRAINING
-    test_raw_training_starts_camera_without_route_or_height();
+    test_raw_training_resets_camera_height_before_alignment();
     test_raw_training_waits_indefinitely_for_first_target();
     test_raw_training_down_then_red_grabs_to_12_5();
 #endif

@@ -1780,14 +1780,9 @@ static void poll_start(uint32_t now, bool stationary)
     switch (phase) {
     case PHASE_START_GIMBAL_WAIT:
         if (!elapsed(now, phase_at, START_GIMBAL_SETTLE_MS)) return;
-#if RAW_PICK_TRAINING
         if (!stationary || abs(imu_rate_d10()) > 10) return;
-        start_reference_alignment(AREA_RAW_1, now);
-        return;
-#else
         set_phase(PHASE_START_STEPPER, now);
         return;
-#endif
     case PHASE_START_STEPPER:
         if (!stepper_ready()) {
             if (elapsed(now, phase_at, 1000U)) {
@@ -1821,7 +1816,11 @@ static void poll_start(uint32_t now, bool stationary)
             }
             return;
         }
+#if RAW_PICK_TRAINING
+        start_reference_alignment(AREA_RAW_1, now);
+#else
         set_phase(PHASE_START_ZONE, now);
+#endif
         return;
     case PHASE_START_ZONE:
         if (k230_state() != K_IDLE && k230_state() != K_FAULT) {
