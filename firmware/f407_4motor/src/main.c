@@ -22,11 +22,12 @@
 #include "route11.h"
 #include "mission.h"
 #include "panel.h"
+#include "scanner.h"
 
 static void print_banner(void)
 {
     log_printf("\r\n四路麦轮控制固件 v%s\r\n", APP_VERSION);
-    log_printf("控制台 USART1 PA9/PA10 115200；K230 USART3；X42S UART4\r\n");
+    log_printf("控制台 USART1；扫码 USART2；K230 USART3；X42S UART4\r\n");
     log_printf("电机 PWM=%luHz，编码器 %d 计数/圈\r\n", (unsigned long)PWM_FREQ_HZ, ENCODER_CPR);
 }
 
@@ -102,6 +103,7 @@ int main(void)
     nav_init();
     chassis_init();
     console_init();
+    scanner_init();
     teach_init();
     if (imu_online && imu_restore_saved()) {
         teach_mark_restored();
@@ -146,6 +148,7 @@ int main(void)
         teach_poll();
         stepper_poll();
         console_poll();
+        scanner_poll();
         k230_poll();
 
         const uint32_t now = millis();
