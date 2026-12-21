@@ -35,6 +35,7 @@ static uint8_t flags;
 enum { CAMERA_HEIGHT_100 = 27484, COUNTS_MM = 65536, PULSES_MM = 3200,
        CAMERA_TOLERANCE = COUNTS_MM / 2, CAMERA_MAX_MA = 1000 };
 static bool camera_move, camera_ready, tracking_height, segment_done;
+static bool camera_from_saved;
 static int64_t camera_position;
 static int32_t mark_height;
 /* A read-only telemetry frame may be dropped without invalidating motion.
@@ -193,7 +194,10 @@ static bool prepare_segment(void)
             }
             return !camera_move;
         }
-        if (llabs(position - last.position) <= CAMERA_TOLERANCE)
+        if (camera_from_saved) {
+            camera_position = (int64_t)last.position + last.offset;
+            camera_from_saved = false;
+        } else if (llabs(position - last.position) <= CAMERA_TOLERANCE)
             camera_position = (int64_t)last.position + last.offset;
         else if (llabs(position) <= CAMERA_TOLERANCE)
             camera_position = position + last.offset;
@@ -497,6 +501,7 @@ void stepper_poll(void)
 void stepper_init(void)
 {
     uart_init(ZDT_UART, BOARD_UART_BAUD);
+    camera_from_saved = false;
     startup_check = true;
     schedule(ST_STOP, 0);  /* Also covers an MCU-only reset while the drive is powered. */
     stepper_poll();
@@ -555,7 +560,16 @@ static bool begin_move(int32_t requested, uint16_t rpm, bool camera)
 
 bool stepper_prepare_camera(void)
 {
+    camera_from_saved = false;
     return begin_move(0, STEPPER_DEFAULT_RPM, true);
+}
+
+bool stepper_prepare_camera_from_saved(void)
+{
+    camera_from_saved = true;
+    if (begin_move(0, STEPPER_DEFAULT_RPM, true)) return true;
+    camera_from_saved = false;
+    return false;
 }
 
 bool stepper_move(int32_t requested, uint16_t rpm)
@@ -569,6 +583,7 @@ bool stepper_move(int32_t requested, uint16_t rpm)
 void stepper_stop(void)
 {
     camera_move = camera_ready = tracking_height = segment_done = false;
+    camera_from_saved = false;
     running = false;
     auto_resume_eligible = false;
     schedule(ST_STOP, 0);
@@ -578,6 +593,7 @@ void stepper_reset(void)
 {
     if (stepper_busy()) return;
     camera_move = camera_ready = tracking_height = segment_done = false;
+    camera_from_saved = false;
     auto_resume_eligible = false;
     auto_resume_count = 0U;
     reset_requested = true;

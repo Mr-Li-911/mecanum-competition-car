@@ -119,6 +119,11 @@ bool stepper_prepare_camera(void)
     fake_stepper_camera_ready = true;
     return true;
 }
+bool stepper_prepare_camera_from_saved(void)
+{
+    fake_stepper_camera_ready = true;
+    return true;
+}
 bool stepper_camera_ready(void) { return fake_stepper_camera_ready; }
 
 bool k230_request(const char *command)
