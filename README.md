@@ -53,6 +53,14 @@ python firmware/f407_4motor/build.py
 
 输出位于 `firmware/f407_4motor/build/`，应用不得越过 `0x080E0000` 的配置扇区。`FIELD_TEST_BOOT=1` 关闭 Flash 路径自动执行和云台启动脉冲。比赛路线由 PE2 按钮启动。
 
+原料区抓取训练镜像只等待屏幕内出现物料，不跑路线、二维码或丝杆找高：
+
+```bash
+python firmware/f407_4motor/build.py --raw-pick
+```
+
+按 PE2 后云台转到 180°并打开补光，K230 开始持续找物料。首次识别前不会因为 60 秒超时退出；锁定目标后按常规颜色引导、圆心对准、下降 50 mm 和颜色稳定逻辑完成三种原料抓取。输出位于 `firmware/f407_4motor/build/raw_pick/`，完成后保持最终舵机姿态并停在 `DONE`。
+
 Android（JDK 17、Android SDK 35 / build-tools 35.0.0，设置 `ANDROID_HOME`）：
 
 ```bash

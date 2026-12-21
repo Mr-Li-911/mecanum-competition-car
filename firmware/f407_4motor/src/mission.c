@@ -27,6 +27,10 @@
 #define QR_FIXED_TASK_CODE "123+132+231+321"
 #endif
 
+#ifndef RAW_PICK_TRAINING
+#define RAW_PICK_TRAINING 0
+#endif
+
 typedef enum { FORWARD, BACK, LEFT, RIGHT, TURN_LEFT, TURN_RIGHT } route_action_t;
 typedef struct { route_action_t zone1, zone2; int16_t amount1, amount2; } route_leg_t;
 
@@ -558,10 +562,20 @@ static void poll_reference_alignment(uint32_t now, bool stationary)
 {
     if (stationary != true || abs(imu_rate_d10()) > 10) return;
 
+#if RAW_PICK_TRAINING
+    /* Keep waiting while the operator places the first object in view. Once a
+     * target has been accepted, retain the normal alignment timeout. */
+    if (raw_approach_step != 0U &&
+        elapsed(now, vision_started, VISION_TIMEOUT_MS)) {
+        mission_abort("REFERENCE_TIMEOUT", now);
+        return;
+    }
+#else
     if (elapsed(now, vision_started, VISION_TIMEOUT_MS)) {
         mission_abort("REFERENCE_TIMEOUT", now);
         return;
     }
+#endif
 
     if (vision_step == 5U) {
         if (!elapsed(now, phase_at, COARSE_REACQUIRE_MS)) return;
@@ -1399,6 +1413,16 @@ static void finish_service(mission_area_t finished, uint32_t now)
     camera_light_on = false;
     service_kind = SERVICE_NONE;
     area = AREA_NONE;
+#if RAW_PICK_TRAINING
+    if (finished == AREA_RAW_1 || finished == AREA_RAW_2) {
+        motion_stop();
+        (void)k230_request("STOP");
+        start_requested = false;
+        log_printf("[MISSION] raw pick training complete\r\n");
+        set_phase(PHASE_DONE, now);
+        return;
+    }
+#endif
     if (resume_leg < ROUTE_COUNT) begin_route_leg(now, resume_leg);
     else set_phase(PHASE_FINAL_STEPPER, now);
 }
@@ -1614,8 +1638,14 @@ static void poll_start(uint32_t now, bool stationary)
     switch (phase) {
     case PHASE_START_GIMBAL_WAIT:
         if (!elapsed(now, phase_at, START_GIMBAL_SETTLE_MS)) return;
+#if RAW_PICK_TRAINING
+        if (!stationary || abs(imu_rate_d10()) > 10) return;
+        start_reference_alignment(AREA_RAW_1, now);
+        return;
+#else
         set_phase(PHASE_START_STEPPER, now);
         return;
+#endif
     case PHASE_START_STEPPER:
         if (!stepper_ready()) {
             if (elapsed(now, phase_at, 1000U)) {

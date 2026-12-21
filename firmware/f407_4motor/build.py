@@ -31,10 +31,21 @@ if __name__ == "__main__":
     parser.add_argument("--full", action="store_true", help="Build the legacy full mission separately")
     parser.add_argument("--skip-qr", action="store_true",
                         help="Build the full mission with QR scan bypassed")
+    parser.add_argument("--raw-pick", action="store_true",
+                        help="Build the raw-area camera alignment and pick trainer")
     args = parser.parse_args()
-    full = args.full or args.skip_qr
-    cflags = CFLAGS + (["-DQR_SCAN_ENABLED=0"] if args.skip_qr else [])
-    OUT = Path("build/full/f407_4motor" if full else "build/f407_4motor")
+    full = args.full or args.skip_qr or args.raw_pick
+    cflags = list(CFLAGS)
+    if args.skip_qr or args.raw_pick:
+        cflags.append("-DQR_SCAN_ENABLED=0")
+    if args.raw_pick:
+        cflags.append("-DRAW_PICK_TRAINING=1")
+    if args.raw_pick:
+        OUT = Path("build/raw_pick/f407_4motor")
+    elif full:
+        OUT = Path("build/full/f407_4motor")
+    else:
+        OUT = Path("build/f407_4motor")
     obj_dir = OUT.parent / "obj"
     (ROOT / obj_dir).mkdir(exist_ok=True, parents=True)
     objects = []

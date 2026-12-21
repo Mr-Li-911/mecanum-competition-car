@@ -461,6 +461,57 @@ static void test_route_leg3_is_920_mm(void)
     assert(route[2].amount1 == 920 && route[2].amount2 == 920);
 }
 
+#if RAW_PICK_TRAINING
+static void test_raw_training_starts_camera_without_route_or_height(void)
+{
+    reset_fixture();
+    phase = PHASE_START_GIMBAL_WAIT;
+    phase_at = 0;
+
+    poll_start(START_GIMBAL_SETTLE_MS - 1U, true);
+    assert(phase == PHASE_START_GIMBAL_WAIT);
+    assert(k230_request_count == 0);
+
+    poll_start(START_GIMBAL_SETTLE_MS, true);
+    assert(phase == PHASE_ROUTE_ALIGN);
+    assert(k230_request_count == 1);
+    assert(center_move_count == 0);
+    assert(!fake_stepper_busy);
+}
+
+static void test_raw_training_waits_indefinitely_for_first_target(void)
+{
+    reset_fixture();
+    phase = PHASE_ROUTE_ALIGN;
+    area = AREA_RAW_1;
+    vision_kind = VISION_REFERENCE;
+    vision_step = 1;
+    raw_approach_step = 0;
+    fake_k230_state = K_IDLE;
+    fake_k230_has_sample = false;
+    fake_k230_missed = true;
+
+    poll_reference_alignment(VISION_TIMEOUT_MS + 1U, true);
+
+    assert(phase == PHASE_ROUTE_ALIGN);
+    assert(raw_approach_step == 0);
+    assert(k230_request_count == 1);
+}
+
+static void test_raw_training_finishes_without_route(void)
+{
+    reset_fixture();
+    phase = PHASE_SERVICE;
+
+    finish_service(AREA_RAW_1, 500);
+
+    assert(phase == PHASE_DONE);
+    assert(!start_requested);
+    assert(!motion_busy());
+    assert(k230_request_count == 1);
+}
+#endif
+
 static void test_route_leg4_is_850_mm(void)
 {
     assert(route[3].zone1 == LEFT && route[3].zone2 == LEFT);
@@ -539,13 +590,19 @@ static void test_button_presses_gimbal_180_first(void)
     poll_start(phase_at + START_GIMBAL_SETTLE_MS - 1U, true);
     assert(phase == PHASE_START_GIMBAL_WAIT);
     poll_start(phase_at + START_GIMBAL_SETTLE_MS, true);
+#if RAW_PICK_TRAINING
+    assert(phase == PHASE_ROUTE_ALIGN);
+#else
     assert(phase == PHASE_START_STEPPER);
+#endif
     assert(camera_light_on);
     assert(fake_stage_angle == -1);
     assert(fake_gripper_angle == -1);
 
+#if !RAW_PICK_TRAINING
     poll_start(phase_at + 1U, true);
     assert(phase == PHASE_START_STEPPER_WAIT);
+#endif
 }
 
 static void test_power_on_support_pose_defers_gimbal_and_stepper(void)
@@ -727,6 +784,11 @@ int main(void)
     test_preloaded_task_is_accepted();
 #if !QR_SCAN_ENABLED
     test_qr_bypass_joins_post_scan_route();
+#endif
+#if RAW_PICK_TRAINING
+    test_raw_training_starts_camera_without_route_or_height();
+    test_raw_training_waits_indefinitely_for_first_target();
+    test_raw_training_finishes_without_route();
 #endif
     puts("PASS: mission reference, color, route, stepper, button and safety");
     return 0;
