@@ -14,6 +14,7 @@ static uint8_t pin_scl = 8U;
 static uint8_t pin_sda = 9U;
 static bool swapped_pins;
 static bool hardware_i2c;
+static unsigned bus_delay_loops = 600U;
 
 #define REG_MODE1 0x00U
 #define REG_MODE2 0x01U
@@ -30,7 +31,7 @@ static void bus_delay(void)
 {
     /* 轻微的软件延时，把总线控制在约 100 kHz。PCA9685 虽然支持高速
      * I2C，但杜邦线和模块上拉下使用较慢时序更稳。 */
-    for (volatile unsigned i = 0U; i < 600U; ++i) __asm volatile("nop");
+    for (volatile unsigned i = 0U; i < bus_delay_loops; ++i) __asm volatile("nop");
 }
 
 static void bus_init(uint8_t scl, uint8_t sda)
@@ -176,6 +177,20 @@ static bool write_channel(uint8_t channel, uint16_t off_count)
                  write_byte((uint8_t)(off_count >> 8U));
     bus_stop();
     return ok;
+}
+
+static void pca_general_call_reset(void)
+{
+    /* The PCA9685 software-reset sequence uses general-call address 0x00
+     * followed by 0x06. Clock both bytes even when the address is NACKed so a
+     * slave left mid-transaction can still consume the reset command. */
+    bus_init(8U, 9U);
+    bus_recover();
+    bus_start();
+    (void)write_byte(0x00U);
+    (void)write_byte(0x06U);
+    bus_stop();
+    delay_ms(5U);
 }
 
 static bool wait_sr1(uint32_t mask, uint32_t timeout)
@@ -367,6 +382,7 @@ bool pca9685_init(void)
 {
     swapped_pins = false;
     hardware_i2c = false;
+    pca_general_call_reset();
     /* Try the STM32 hardware I2C peripheral first. It is less sensitive to
      * software-loop timing than the legacy bit-banged fallback below. */
     bus_init(8U, 9U);
@@ -378,11 +394,14 @@ bool pca9685_init(void)
 
     hardware_i2c_deinit();
 
-    for (unsigned orientation = 0U; orientation < 2U; ++orientation) {
-        const uint8_t scl = orientation == 0U ? 8U : 9U;
-        const uint8_t sda = orientation == 0U ? 9U : 8U;
-        for (uint8_t address = 0x40U; address < 0x80U; ++address) {
-            if (configure_device(scl, sda, orientation != 0U, address)) return true;
+    for (unsigned speed = 0U; speed < 2U; ++speed) {
+        bus_delay_loops = speed == 0U ? 600U : 3000U;
+        for (unsigned orientation = 0U; orientation < 2U; ++orientation) {
+            const uint8_t scl = orientation == 0U ? 8U : 9U;
+            const uint8_t sda = orientation == 0U ? 9U : 8U;
+            for (uint8_t address = 0x40U; address < 0x80U; ++address) {
+                if (configure_device(scl, sda, orientation != 0U, address)) return true;
+            }
         }
     }
     return false;
