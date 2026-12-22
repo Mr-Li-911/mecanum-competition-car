@@ -66,7 +66,8 @@ void servo_pwm_init(void)
      * 探测失败才回退到原来的 STM32 定时器直连方案。 */
     pca_online = pca9685_init();
     if (pca_online) {
-        log_printf("[SERVO] PCA9685 online at I2C 0x40 (%s), channels 0-2\r\n",
+        log_printf("[SERVO] PCA9685 online at I2C 0x%02X (%s), channels 0-2\r\n",
+                   (unsigned)pca9685_address(),
                    pca9685_uses_swapped_pins() ? "SCL=PB9 SDA=PB8"
                                                : "SCL=PB8 SDA=PB9");
         return;

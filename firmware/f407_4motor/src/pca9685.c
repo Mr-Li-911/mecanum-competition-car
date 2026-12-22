@@ -8,7 +8,7 @@
 #include "clock.h"
 #include "stm32f4xx.h"
 
-#define PCA_ADDR 0x40U
+static uint8_t pca_addr = 0x40U;
 static uint8_t pin_scl = 8U;
 static uint8_t pin_sda = 9U;
 static bool swapped_pins;
@@ -26,7 +26,9 @@ static unsigned sda_read(void) { return (GPIOB->IDR >> pin_sda) & 1U; }
 
 static void bus_delay(void)
 {
-    for (volatile unsigned i = 0U; i < 90U; ++i) __asm volatile("nop");
+    /* 轻微的软件延时，把总线控制在约 100 kHz。PCA9685 虽然支持高速
+     * I2C，但杜邦线和模块上拉下使用较慢时序更稳。 */
+    for (volatile unsigned i = 0U; i < 600U; ++i) __asm volatile("nop");
 }
 
 static void bus_init(uint8_t scl, uint8_t sda)
@@ -141,7 +143,7 @@ static uint8_t read_byte(bool acknowledge)
 static bool write_reg(uint8_t reg, uint8_t value)
 {
     bus_start();
-    const bool ok = write_byte((uint8_t)(PCA_ADDR << 1U)) &&
+    const bool ok = write_byte((uint8_t)(pca_addr << 1U)) &&
                     write_byte(reg) && write_byte(value);
     bus_stop();
     return ok;
@@ -151,10 +153,10 @@ static bool read_reg(uint8_t reg, uint8_t *value)
 {
     if (!value) return false;
     bus_start();
-    bool ok = write_byte((uint8_t)(PCA_ADDR << 1U)) && write_byte(reg);
+    bool ok = write_byte((uint8_t)(pca_addr << 1U)) && write_byte(reg);
     if (ok) {
         bus_start();
-        ok = write_byte((uint8_t)((PCA_ADDR << 1U) | 1U));
+        ok = write_byte((uint8_t)((pca_addr << 1U) | 1U));
         if (ok) *value = read_byte(false);
     }
     bus_stop();
@@ -166,7 +168,7 @@ static bool write_channel(uint8_t channel, uint16_t off_count)
     if (channel >= 16U) return false;
     const uint8_t reg = (uint8_t)(REG_LED0_ON_L + channel * 4U);
     bus_start();
-    bool ok = write_byte((uint8_t)(PCA_ADDR << 1U)) && write_byte(reg);
+    bool ok = write_byte((uint8_t)(pca_addr << 1U)) && write_byte(reg);
     if (ok) ok = write_byte(0U) && write_byte(0U);
     if (ok) ok = write_byte((uint8_t)(off_count & 0xFFU)) &&
                  write_byte((uint8_t)(off_count >> 8U));
@@ -174,12 +176,14 @@ static bool write_channel(uint8_t channel, uint16_t off_count)
     return ok;
 }
 
-static bool configure_device(uint8_t scl, uint8_t sda, bool swapped)
+static bool configure_device(uint8_t scl, uint8_t sda, bool swapped,
+                             uint8_t address)
 {
     bus_init(scl, sda);
     bus_recover();
+    pca_addr = address;
 
-    /* Reading MODE1 proves that address 0x40 actually ACKed. */
+    /* Reading MODE1 proves that the scanned address actually ACKed. */
     uint8_t mode = 0U;
     if (!read_reg(REG_MODE1, &mode)) return false;
 
@@ -201,13 +205,24 @@ static bool configure_device(uint8_t scl, uint8_t sda, bool swapped)
 bool pca9685_init(void)
 {
     swapped_pins = false;
-    if (configure_device(8U, 9U, false)) return true;
-    return configure_device(9U, 8U, true);
+    for (unsigned orientation = 0U; orientation < 2U; ++orientation) {
+        const uint8_t scl = orientation == 0U ? 8U : 9U;
+        const uint8_t sda = orientation == 0U ? 9U : 8U;
+        for (uint8_t address = 0x40U; address < 0x80U; ++address) {
+            if (configure_device(scl, sda, orientation != 0U, address)) return true;
+        }
+    }
+    return false;
 }
 
 bool pca9685_uses_swapped_pins(void)
 {
     return swapped_pins;
+}
+
+uint8_t pca9685_address(void)
+{
+    return pca_addr;
 }
 
 bool pca9685_set_pulse_us(uint8_t channel, uint16_t pulse_us)
