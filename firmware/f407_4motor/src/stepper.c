@@ -194,6 +194,8 @@ static bool prepare_segment(void)
             }
             return !camera_move;
         }
+        /* 训练/完整任务启动允许从已知实时位置返回 Flash 中保存的相机高度。
+         * position+offset 是实际目标；当前 position 用于计算剩余相对脉冲。 */
         if (camera_from_saved) {
             camera_position = (int64_t)last.position + last.offset;
             camera_from_saved = false;
@@ -566,6 +568,8 @@ bool stepper_prepare_camera(void)
 
 bool stepper_prepare_camera_from_saved(void)
 {
+    /* 与普通相机高度恢复的区别：允许当前位置与上次标定点不同，
+     * 但目标仍必须来自带 CRC 的 Flash 检查点。 */
     camera_from_saved = true;
     if (begin_move(0, STEPPER_DEFAULT_RPM, true)) return true;
     camera_from_saved = false;

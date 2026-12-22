@@ -44,6 +44,8 @@ bool competition_scan_pending(void)
 
 bool competition_scan(void)
 {
+    /* ADL615H 连续扫描，这里不主动发送读码命令，只开启一个接收窗口。
+     * 窗口开启前清空旧字节，防止车辆移动过程中扫到的二维码被误用。 */
     if (competition_scan_pending()) return false;
     code[0]=0;
     waiting=true;
@@ -69,6 +71,8 @@ bool competition_get_task(task_code_t *out)
 
 void competition_receive(const char *line)
 {
+    /* scanner.c 已去掉 CR/LF，此处只接受完整 15 字符任务码。
+     * 窗口关闭、长度不对或任务码非法时都直接丢弃。 */
     if (!competition_scan_pending() || line == NULL) return;
     const size_t n = strlen(line);
     if (n != TASK_LENGTH) return;

@@ -68,6 +68,8 @@ static bool all_stopped(void)
 
 int main(void)
 {
+    /* 先让电机保持停止，再初始化显示、面板和各个串口。急停状态必须在
+     * 传感器初始化之前建立，避免上电期间底盘意外动作。 */
     clock_init();
     /* Brake immediately on reset. Buffer early READY and console STOP frames
      * while the supplies settle, before starting sensor initialization. */
@@ -75,6 +77,7 @@ int main(void)
     led_init();
     panel_init();
     uart_init(CONSOLE_UART, BOARD_UART_BAUD);
+    /* USART3 接 K230，UART4 接 X42S 丝杆驱动器。 */
     k230_init();
     stepper_init();
     print_banner();
@@ -85,6 +88,7 @@ int main(void)
         led_poll(false, false);
     }
 
+    /* 参数和高度检查点都保存在 Flash；标定值失效时使用安全默认值。 */
     const bool config_ok = config_load();
     cfg_t *config = config_get();
     profile_config = config->profile;
@@ -103,6 +107,7 @@ int main(void)
     nav_init();
     chassis_init();
     console_init();
+    /* USART2 专用于 ADL615H，9600 8N1 连续输出二维码文本。 */
     scanner_init();
     teach_init();
     if (imu_online && imu_restore_saved()) {
@@ -146,6 +151,7 @@ int main(void)
         imu_poll(neutral);
 
         teach_poll();
+        /* 各串口均使用非阻塞轮询，不能让扫码或 K230 等待阻塞底盘控制。 */
         stepper_poll();
         console_poll();
         scanner_poll();
@@ -154,6 +160,7 @@ int main(void)
         const uint32_t now = millis();
         const bool stationary = !nav_busy() && !teach_active() && all_stopped();
         const bool pressed = (GPIOE->IDR & GPIO_IDR_ID2) == 0U;
+        /* PE2 是所有正式任务和训练流程的唯一启动入口。 */
         mission_button_poll(now, pressed, stationary);
         if (route11_active()) {
             route11_poll(now, stationary);
@@ -171,6 +178,7 @@ int main(void)
             speed_ctrl_update(elapsed);
             const bool stationary_after_update =
                 !nav_busy() && !teach_active() && all_stopped();
+            /* 50 ms 控制周期推进路线、视觉、丝杆和舵机服务状态机。 */
             mission_poll(millis(), stationary_after_update);
             if (route11_active()) route11_poll(millis(), stationary_after_update);
 

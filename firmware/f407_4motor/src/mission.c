@@ -34,11 +34,9 @@
 typedef enum { FORWARD, BACK, LEFT, RIGHT, TURN_LEFT, TURN_RIGHT } route_action_t;
 typedef struct { route_action_t zone1, zone2; int16_t amount1, amount2; } route_leg_t;
 
-/*
- * The existing field-tested route is one closed field lap. Run it twice: the
- * first lap carries batch one through raw/process/storage, and the second lap
- * skips QR then carries batch two through the same three service areas.
- */
+/* 场地路线是一圈闭合路线，完整任务连续行驶两圈。
+ * 第一圈完成第一批原料、加工和仓储；第二圈使用同一任务码的第二批数据。
+ * 每一行分别保存启停区 1、启停区 2 的动作以及对应毫米或角度。 */
 static const route_leg_t route[] = {
     {LEFT, LEFT, 150, 150},
     {BACK, FORWARD, 1040, 1040},
@@ -120,6 +118,7 @@ static const int32_t store_offset_x10 = 0;
 static const int32_t store_offset_y10 = 0;
 
 typedef enum {
+    /* 上电初始化、待命和 PE2 启动序列。 */
     PHASE_BOOT_SERVO,
     PHASE_BOOT_SERVO_WAIT,
     PHASE_IDLE,
@@ -128,7 +127,7 @@ typedef enum {
     PHASE_START_GIMBAL_WAIT,
     PHASE_START_ZONE,
     PHASE_START_ZONE_WAIT,
-    PHASE_START_SAFETY,
+    PHASE_START_SAFETY,   /* 等待按键释放并确认车辆、IMU、丝杆均稳定。 */
     PHASE_ROUTE_MOVE,
     PHASE_ROUTE_NUDGE,
     PHASE_ROUTE_QR_LEFT,
@@ -136,14 +135,14 @@ typedef enum {
     PHASE_ROUTE_QR_RIGHT,
     PHASE_ROUTE_QR_RESET_LOW,
     PHASE_ROUTE_QR_RESET_WAIT,
-    PHASE_ROUTE_ALIGN,
-    PHASE_SERVICE,
-    PHASE_SERVICE_VISION,
+    PHASE_ROUTE_ALIGN,    /* K230 寻找区域并完成二维对准。 */
+    PHASE_SERVICE,        /* 当前区域的固定舵机、丝杆和夹爪流程。 */
+    PHASE_SERVICE_VISION, /* 加工区或仓储区的颜色精对准。 */
     PHASE_FINAL_STEPPER,
     PHASE_FINAL_SERVO,
     PHASE_FINAL_HOLD,
     PHASE_DONE,
-    PHASE_FAULT
+    PHASE_FAULT           /* 安全故障锁存，必须复位/重新上电。 */
 } mission_phase_t;
 
 typedef enum {
@@ -494,6 +493,8 @@ static void request_reference_again(uint32_t now)
 
 static void start_raw_approach(uint32_t now, int32_t forward, int32_t left)
 {
+    /* 颜色块还未形成完整圆时，仅沿较大误差轴移动；单步最多 20 mm，
+     * 并限制总次数，避免噪声造成来回振荡。 */
     if (abs(forward) > CENTER_MAX_MM || abs(left) > CENTER_MAX_MM) {
         mission_abort("RAW_APPROACH_RANGE", now);
         return;
@@ -552,6 +553,7 @@ static bool recorded_move_ok(int32_t target_mm, int32_t tolerance_mm)
 
 static void finish_reference_alignment(uint32_t now)
 {
+    /* 圆心对准结束：云台回到朝下位置，并按区域切换到原料、加工或仓储服务。 */
     servo_set_angle(SERVO_GIMBAL, START_GIMBAL_DEG);
     phase_at = now;
     service_setup_step = 4;
@@ -1588,6 +1590,9 @@ static void start_qr_scan(uint32_t now)
 
 static void route_leg_finished(uint32_t now)
 {
+    /* 特殊路点会暂停连续路线并插入服务动作：
+     * leg 4=原料区，leg 9=加工区，leg 12=仓储区。服务完成后从 resume_leg
+     * 继续。第一圈 leg 20 回到起点开始第二圈，第二圈 leg 20 进入回收姿态。 */
     if (route_cycle == 0U && start_zone == 1U && route_leg == 1U) {
 #if QR_SCAN_ENABLED
         motion_route_move_at(0, QR_SHIFT_MM, planned_heading_deg);
@@ -1706,6 +1711,8 @@ static void poll_qr_shift(uint32_t now, bool stationary, bool left)
 
 static void poll_qr(uint32_t now)
 {
+    /* ADL615H 在扫码窗口内把完整任务码送入 competition_receive。
+     * 收到任务后右移 100 mm 回路线；超时则复位扫码通道并重试。 */
     if (competition_scan_pending()) return;
     task_code_t scanned;
     if (competition_get_task(&scanned)) {
@@ -1740,6 +1747,8 @@ static void restart_initial_pose(uint32_t now)
 
 static void start_button_cycle(uint32_t now)
 {
+    /* PE2 启动入口：清掉旧任务状态，云台立即到 180°、开补光，
+     * 随后由 poll_start 完成丝杆高度复位和启停区识别。 */
     start_requested = true;
     button_released_at = 0;
     qr_reset_count = 0;
@@ -1957,6 +1966,7 @@ static void poll_final(uint32_t now)
 
 void mission_init(uint32_t now)
 {
+    /* 上电只初始化夹爪与载物台，云台和丝杆保持不动等待 PE2。 */
     phase = PHASE_BOOT_SERVO;
     area = AREA_NONE;
     service_kind = SERVICE_NONE;
@@ -2011,6 +2021,7 @@ void mission_init(uint32_t now)
 
 void mission_poll(uint32_t now, bool stationary)
 {
+    /* 非阻塞总状态机：每个控制周期只推进一步，不在这里等待硬件完成。 */
     switch (phase) {
     case PHASE_BOOT_SERVO:
     case PHASE_BOOT_SERVO_WAIT:
