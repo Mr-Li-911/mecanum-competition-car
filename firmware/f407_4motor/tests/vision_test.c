@@ -199,6 +199,10 @@ static const char *example="132+231+213+132";
 static void test_plan(void)
 {
     const char *orders[]={"123","132","213","231","312","321"};
+    task_code_t plus_task, minus_task;
+    assert(task_parse("132+231+213+132",15,&plus_task));
+    assert(task_parse("132-231-213-132",15,&minus_task));
+    assert(!memcmp(&plus_task,&minus_task,sizeof plus_task));
     for (unsigned n=0;n<1296;n++) {
         char text[16];
         snprintf(text,sizeof(text),"%s+%s+%s+%s",orders[n%6],orders[n/6%6],orders[n/36%6],orders[n/216]);
@@ -226,12 +230,17 @@ static void test_plan(void)
     assert(!task_parse("123+123",7,NULL));
     assert(!task_parse("132+221+213+132",15,NULL));
     assert(!task_parse("123+231/213+132",15,NULL));
+    assert(!task_parse("123+231-213+132",15,NULL));
     assert(!task_parse("123+231+213+13S",15,NULL));
-    puts("PASS: 1296 task codes x 24 actions, including same-color stacking");
+    puts("PASS: 1296 task codes x 24 actions, plus/minus separators and same-color stacking");
 }
 static void test_bridge(void)
 {
     task_code_t task;
+    char packet[34];
+    assert(scan_reply_format(packet,0xabc123,"123-132-231-321"));
+    assert(scan_reply_parse(packet,0xabc123,&task));
+    assert(task.batch[0][0].color==1 && task.batch[0][0].process_slot==1);
     assert(competition_scan() && !competition_scan());
     assert(!competition_get_task(&task));
     competition_receive("123+123");
