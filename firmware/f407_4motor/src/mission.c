@@ -123,8 +123,6 @@ typedef enum {
     PHASE_BOOT_SERVO,
     PHASE_BOOT_SERVO_WAIT,
     PHASE_IDLE,
-    PHASE_START_STEPPER,
-    PHASE_START_STEPPER_WAIT,
     PHASE_START_GIMBAL_WAIT,
     PHASE_START_ZONE,
     PHASE_START_ZONE_WAIT,
@@ -210,7 +208,6 @@ static uint8_t raw_color_retries;
 static uint8_t coarse_reversals;
 static uint8_t coarse_recoveries;
 static uint8_t qr_reset_count;
-static uint8_t boot_stepper_attempts;
 
 static int32_t planned_heading_deg;
 static int32_t center_first_mm;
@@ -247,10 +244,11 @@ static bool elapsed(uint32_t now, uint32_t since, uint32_t ms)
 static bool stationary_ready(bool stationary)
 {
     /* 启动正式路线前的总安全条件。不只是“轮子没输出”，还要求：
-     * IMU 正常、速度控制开启、丝杆空闲、相机高度已确认、车已静稳、角速度足够小。 */
+     * IMU 正常、速度控制开启、丝杆空闲、车已静稳、角速度足够小。
+     * PE2 启动流程保持当前丝杆高度，不再先移动到固定相机高度。 */
     return stationary && !motion_busy() && imu_ok() &&
            speed_ctrl_is_enabled() && stepper_ready() &&
-           stepper_camera_ready() && imu_data()->quiet_ms >= 260U &&
+           imu_data()->quiet_ms >= 260U &&
            abs(imu_rate_d10()) <= 10;
 }
 
@@ -1817,12 +1815,11 @@ static void start_button_cycle(uint32_t now)
 {
     /* 第一次按下 PE2：记录启动请求，云台立即到 180°、载物台到 0°并点亮补光。 */
     /* PE2 启动入口：清掉旧任务状态，云台立即到 180°，同时把载物台重发到 0°，
-     * 避免舵机电源晚于上电初始化接通时载物台仍停在旧位置；随后由 poll_start
-     * 完成丝杆高度复位和启停区识别。 */
+     * 避免舵机电源晚于上电初始化接通时载物台仍停在旧位置。丝杆保持当前
+     * 高度，云台稳定后直接由 K230 识别启停区。 */
     start_requested = true;
     button_released_at = 0;
     qr_reset_count = 0;
-    boot_stepper_attempts = 0;
     competition_cancel();
     servo_set_angle(SERVO_GIMBAL, START_GIMBAL_DEG);
     servo_set_angle(SERVO_STAGE, START_STAGE_DEG);
@@ -1860,48 +1857,14 @@ static void poll_boot(uint32_t now)
 static void poll_start(uint32_t now, bool stationary)
 {
     /* PE2 启动状态机，顺序固定：
-     *   云台稳定 -> 丝杆回标定高度 -> K230 找启停区
+     *   云台稳定 -> K230 找启停区
      *   -> 等待按钮松开 1 秒 -> 安全检查 -> 开始路线。
+     * 启动过程不再移动丝杆，保持操作人员预先调整并记忆的当前高度。
      * 启动区 1/2 的区别只影响路线表中的方向和距离。 */
     switch (phase) {
     case PHASE_START_GIMBAL_WAIT:
         if (!elapsed(now, phase_at, START_GIMBAL_SETTLE_MS)) return;
         if (!stationary || abs(imu_rate_d10()) > 10) return;
-        set_phase(PHASE_START_STEPPER, now);
-        return;
-    case PHASE_START_STEPPER:
-        if (!stepper_ready()) {
-            if (elapsed(now, phase_at, 1000U)) {
-                stepper_reset();
-                phase_at = now;
-            }
-            return;
-        }
-        if (!stepper_prepare_camera_from_saved()) {
-            if (elapsed(now, phase_at, 1000U)) phase_at = now;
-            return;
-        }
-        if (++boot_stepper_attempts > 5U) {
-            mission_abort("HEIGHT_UNSET", now);
-            return;
-        }
-        set_phase(PHASE_START_STEPPER_WAIT, now);
-        return;
-    case PHASE_START_STEPPER_WAIT:
-        if (stepper_busy()) {
-            if (elapsed(now, phase_at, STEPPER_TIMEOUT_MS)) {
-                stepper_stop();
-                phase_at = now;
-            }
-            return;
-        }
-        if (!stepper_camera_ready()) {
-            if (elapsed(now, phase_at, 2000U)) {
-                stepper_reset();
-                set_phase(PHASE_START_STEPPER, now);
-            }
-            return;
-        }
 #if RAW_PICK_TRAINING
         start_reference_alignment(AREA_RAW_1, now);
 #else
@@ -2074,7 +2037,6 @@ void mission_init(uint32_t now)
     vision_step = 0;
     vision_moves = 0;
     qr_reset_count = 0;
-    boot_stepper_attempts = 0;
     planned_heading_deg = 0;
     target_distance_mm = 0;
     nudge_target_mm = 0;
@@ -2106,8 +2068,6 @@ void mission_poll(uint32_t now, bool stationary)
     case PHASE_BOOT_SERVO_WAIT:
         poll_boot(now);
         return;
-    case PHASE_START_STEPPER:
-    case PHASE_START_STEPPER_WAIT:
     case PHASE_START_GIMBAL_WAIT:
     case PHASE_START_ZONE:
     case PHASE_START_ZONE_WAIT:
@@ -2226,8 +2186,7 @@ void mission_report(uint32_t now)
 {
     /* 控制台 `mission` 命令打印的摘要。故障、区域、路线段和视觉步骤都能在这里看到。 */
     static const char *const names[] = {
-        "BOOT_SERVO", "BOOT_SERVO_WAIT", "IDLE", "START_STEPPER",
-        "START_STEPPER_WAIT", "START_GIMBAL_WAIT",
+        "BOOT_SERVO", "BOOT_SERVO_WAIT", "IDLE", "START_GIMBAL_WAIT",
         "START_ZONE", "START_ZONE_WAIT", "START_SAFETY", "ROUTE", "NUDGE",
         "QR_LEFT", "QR_WAIT", "QR_RIGHT", "QR_RESET_LOW", "QR_RESET_WAIT",
         "ALIGN", "SERVICE", "SERVICE_ALIGN", "FINAL_STEPPER", "FINAL_SERVO",
