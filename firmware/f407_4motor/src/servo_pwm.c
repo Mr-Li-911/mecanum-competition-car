@@ -9,6 +9,16 @@
 
 static bool pca_online;
 
+static uint8_t pca_channel(uint8_t servo_idx)
+{
+    switch (servo_idx) {
+    case SERVO_STAGE:   return 0U;
+    case SERVO_GIMBAL:  return 1U;
+    case SERVO_GRIPPER: return 2U;
+    default:            return 0xFFU;
+    }
+}
+
 static void gpio_af(GPIO_TypeDef *port, uint32_t pin, uint32_t af)
 {
     port->MODER = (port->MODER & ~(3UL << (pin * 2U))) | (2UL << (pin * 2U));
@@ -27,8 +37,9 @@ static void gpio_af(GPIO_TypeDef *port, uint32_t pin, uint32_t af)
 void servo_pwm_write(uint8_t idx, uint16_t pulse_us)
 {
     if (pca_online) {
-        /* 外部 PCA9685 在线时，舵机编号直接映射到 CH0/CH1/CH2。 */
-        (void)pca9685_set_pulse_us(idx, pulse_us);
+        /* 板端接线固定：CH0=载物台，CH1=云台，CH2=夹爪。 */
+        const uint8_t channel = pca_channel(idx);
+        if (channel < 16U) (void)pca9685_set_pulse_us(channel, pulse_us);
         return;
     }
     switch (idx) {

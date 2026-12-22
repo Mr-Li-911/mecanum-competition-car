@@ -24,6 +24,26 @@
 #include "panel.h"
 #include "scanner.h"
 
+/* RAM debug mailbox for bench servo checks when no console UART is attached.
+ * Write index, angle and a new request number through SWD. The request is
+ * handled by the normal main loop so SysTick and the hardware I2C driver keep
+ * their regular execution context. */
+volatile uint8_t g_servo_debug_index;
+volatile int16_t g_servo_debug_angle;
+volatile uint32_t g_servo_debug_request;
+volatile uint32_t g_servo_debug_done;
+
+static void servo_debug_poll(void)
+{
+    static uint32_t seen;
+    if (g_servo_debug_request == seen) return;
+    seen = g_servo_debug_request;
+    if (g_servo_debug_index < SERVO_COUNT) {
+        servo_set_angle(g_servo_debug_index, g_servo_debug_angle);
+    }
+    g_servo_debug_done = seen;
+}
+
 /* 主程序负责“把各个模块接起来”，不直接在这里写路线细节：
  *   1. 上电先刹车并初始化串口；
  *   2. 读取 Flash 参数和标定；
@@ -170,6 +190,7 @@ int main(void)
         /* 各串口均使用非阻塞轮询，不能让扫码或 K230 等待阻塞底盘控制。 */
         stepper_poll();
         console_poll();
+        servo_debug_poll();
         scanner_poll();
         k230_poll();
 

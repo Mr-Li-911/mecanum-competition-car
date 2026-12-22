@@ -130,7 +130,7 @@ python firmware/f407_4motor/build.py --skip-qr
 - 控制台/ESP32 桥：USART1 `PA9=TX, PA10=RX, 115200`。
 - K230：USART3 `PD8=TX, PD9=RX, 115200`。
 - X42S：UART4 `PC10=TX, PC11=RX, 115200`，模块自动收发，无 DE 控制。
-- IMU：软件 I²C `PB10=SCL, PB11=SDA`。舵机默认直连 `PE5/PB9/PB14`；上电若在 I²C1 `PB8=SCL/PB9=SDA` 的 `0x40` 地址检测到 PCA9685，则自动改用其 CH0–CH2 输出。
+- IMU：软件 I²C `PB10=SCL, PB11=SDA`。舵机默认直连 `PE5/PB9/PB14`；上电会扫描 PCA9685 的 I²C1 `PB8/PB9` 和 I²C3 `PA8=SCL/PC9=SDA`。当前整车使用 `PA8/PC9`，PCA 输出映射为 `CH0=载物台、CH1=云台、CH2=夹爪`。
 - 参数在 Flash 扇区 11 `0x080E0000`。`config.h` 的旧前缀、舵机块和尾部 48 字节 IMU 标定块布局不变，已有的标定、舵机限幅、路径与参数可继续读取。
 
 实车首次使用或安装变化后按 `~0 → ~1 → ~2` 标定。`G/T/goto/prun` 需要姿态有效且车已停稳；RoutePad 手动测线的 400 ms 失联保护和松手制动始终生效。断电、载物、升降动作和带载测试按现场规程执行。
