@@ -1,8 +1,9 @@
-/* PCA9685 driver over a small bit-banged I2C1 bus on PB8/PB9.
+/* PCA9685 driver over hardware or bit-banged I2C1 on PB8/PB9.
  *
  * The project already bit-bangs the IMU on a separate GPIO pair. Keeping this
  * bus independent avoids sharing a bus lock between 100 Hz IMU sampling and
- * servo writes. PB8/PB9 are released for I2C only after the PCA9685 answers. */
+ * servo writes. Hardware I2C is tried first. The bit-banged path remains for
+ * boards whose pull-ups or wire routing do not work with the peripheral. */
 #include "pca9685.h"
 
 #include "clock.h"
@@ -12,6 +13,7 @@ static uint8_t pca_addr = 0x40U;
 static uint8_t pin_scl = 8U;
 static uint8_t pin_sda = 9U;
 static bool swapped_pins;
+static bool hardware_i2c;
 
 #define REG_MODE1 0x00U
 #define REG_MODE2 0x01U
@@ -176,6 +178,165 @@ static bool write_channel(uint8_t channel, uint16_t off_count)
     return ok;
 }
 
+static bool wait_sr1(uint32_t mask, uint32_t timeout)
+{
+    while (timeout--) {
+        if (I2C1->SR1 & mask) return true;
+    }
+    return false;
+}
+
+static void hardware_stop(void)
+{
+    I2C1->CR1 |= I2C_CR1_STOP;
+    uint32_t timeout = 20000U;
+    while (timeout-- && (I2C1->SR2 & I2C_SR2_BUSY)) {
+    }
+}
+
+static bool hardware_start(void)
+{
+    uint32_t timeout = 20000U;
+    I2C1->CR1 |= I2C_CR1_START;
+    if (!wait_sr1(I2C_SR1_SB, timeout)) return false;
+    return true;
+}
+
+static bool hardware_address(uint8_t address, bool read)
+{
+    I2C1->DR = (uint8_t)((address << 1U) | (read ? 1U : 0U));
+    uint32_t timeout = 20000U;
+    while (timeout--) {
+        const uint32_t status = I2C1->SR1;
+        if (status & I2C_SR1_AF) {
+            I2C1->SR1 &= ~I2C_SR1_AF;
+            hardware_stop();
+            return false;
+        }
+        if (status & I2C_SR1_ADDR) {
+            (void)I2C1->SR2;
+            return true;
+        }
+    }
+    hardware_stop();
+    return false;
+}
+
+static bool hardware_write_regs(uint8_t address, uint8_t reg,
+                                const uint8_t *data, unsigned count)
+{
+    if (!hardware_start() || !hardware_address(address, false)) return false;
+    if (!wait_sr1(I2C_SR1_TXE, 20000U)) { hardware_stop(); return false; }
+    I2C1->DR = reg;
+    for (unsigned i = 0U; i < count; ++i) {
+        if (!wait_sr1(I2C_SR1_TXE, 20000U)) { hardware_stop(); return false; }
+        I2C1->DR = data[i];
+    }
+    if (!wait_sr1(I2C_SR1_BTF, 20000U)) { hardware_stop(); return false; }
+    hardware_stop();
+    return true;
+}
+
+static bool hardware_read_reg(uint8_t address, uint8_t reg, uint8_t *value)
+{
+    if (!value) return false;
+    if (!hardware_start() || !hardware_address(address, false)) return false;
+    if (!wait_sr1(I2C_SR1_TXE, 20000U)) { hardware_stop(); return false; }
+    I2C1->DR = reg;
+    if (!wait_sr1(I2C_SR1_BTF, 20000U)) { hardware_stop(); return false; }
+
+    /* A one-byte receive is a special STM32 sequence: disable ACK before
+     * clearing ADDR, then program STOP and read the received byte. Clearing
+     * ADDR first would let the peripheral acknowledge and clock another byte. */
+    if (!hardware_start()) return false;
+    I2C1->DR = (uint8_t)((address << 1U) | 1U);
+    uint32_t timeout = 20000U;
+    while (timeout--) {
+        const uint32_t status = I2C1->SR1;
+        if (status & I2C_SR1_AF) {
+            I2C1->SR1 &= ~I2C_SR1_AF;
+            hardware_stop();
+            return false;
+        }
+        if (status & I2C_SR1_ADDR) break;
+    }
+    if (!(I2C1->SR1 & I2C_SR1_ADDR)) { hardware_stop(); return false; }
+    I2C1->CR1 &= ~I2C_CR1_ACK;
+    (void)I2C1->SR1;
+    (void)I2C1->SR2;
+    I2C1->CR1 |= I2C_CR1_STOP;
+    if (!wait_sr1(I2C_SR1_RXNE, 20000U)) {
+        uint32_t idle_timeout = 20000U;
+        while (idle_timeout-- && (I2C1->SR2 & I2C_SR2_BUSY)) {
+        }
+        return false;
+    }
+    *value = (uint8_t)I2C1->DR;
+    uint32_t idle_timeout = 20000U;
+    while (idle_timeout-- && (I2C1->SR2 & I2C_SR2_BUSY)) {
+    }
+    return true;
+}
+
+static void hardware_i2c_init(void)
+{
+    RCC->AHB1ENR |= RCC_AHB1ENR_GPIOBEN;
+    RCC->APB1ENR |= RCC_APB1ENR_I2C1EN;
+    (void)RCC->AHB1ENR;
+    (void)RCC->APB1ENR;
+
+    GPIOB->OTYPER |= (1UL << 8U) | (1UL << 9U);
+    GPIOB->PUPDR = (GPIOB->PUPDR & ~((3UL << 16U) | (3UL << 18U))) |
+                   (1UL << 16U) | (1UL << 18U);
+    GPIOB->MODER = (GPIOB->MODER & ~((3UL << 16U) | (3UL << 18U))) |
+                   (2UL << 16U) | (2UL << 18U);
+    GPIOB->AFR[1] = (GPIOB->AFR[1] & ~0x000000FFUL) | 0x00000044UL;
+
+    I2C1->CR1 &= ~I2C_CR1_PE;
+    I2C1->CR1 |= I2C_CR1_SWRST;
+    I2C1->CR1 &= ~I2C_CR1_SWRST;
+    uint32_t pclk_mhz = clock_apb1_hz() / 1000000U;
+    I2C1->CR2 = pclk_mhz;
+    I2C1->CCR = clock_apb1_hz() / 200000U; /* 100 kHz standard mode. */
+    I2C1->TRISE = pclk_mhz + 1U;
+    I2C1->CR1 = I2C_CR1_PE | I2C_CR1_ACK;
+    delay_ms(1U);
+}
+
+static void hardware_i2c_deinit(void)
+{
+    /* Switch back through PE=0 so a failed scan cannot leave I2C1 owning the
+     * pins while the bit-banged fallback tries to recover the bus. */
+    I2C1->CR1 &= ~I2C_CR1_PE;
+    I2C1->CR1 |= I2C_CR1_SWRST;
+    I2C1->CR1 &= ~I2C_CR1_SWRST;
+}
+
+static bool configure_hardware_address(uint8_t address)
+{
+    pca_addr = address;
+    uint8_t mode = 0U;
+    if (!hardware_read_reg(address, REG_MODE1, &mode)) return false;
+    const uint8_t sleep = 0x10U;
+    const uint8_t mode2 = 0x04U;
+    const uint8_t prescale = 121U;
+    const uint8_t wake = 0x20U;
+    const uint8_t off[] = {0U, 0U, 0U, 0x10U};
+    if (!hardware_write_regs(address, REG_MODE1, &sleep, 1U)) return false;
+    if (!hardware_write_regs(address, REG_MODE2, &mode2, 1U)) return false;
+    if (!hardware_write_regs(address, REG_PRESCALE, &prescale, 1U)) return false;
+    delay_ms(2U);
+    if (!hardware_write_regs(address, REG_MODE1, &wake, 1U)) return false;
+    delay_ms(2U);
+    for (uint8_t channel = 0U; channel < 16U; ++channel) {
+        const uint8_t reg = (uint8_t)(REG_LED0_ON_L + channel * 4U);
+        if (!hardware_write_regs(address, reg, off, sizeof(off))) return false;
+    }
+    hardware_i2c = true;
+    swapped_pins = false;
+    return true;
+}
+
 static bool configure_device(uint8_t scl, uint8_t sda, bool swapped,
                              uint8_t address)
 {
@@ -205,6 +366,18 @@ static bool configure_device(uint8_t scl, uint8_t sda, bool swapped,
 bool pca9685_init(void)
 {
     swapped_pins = false;
+    hardware_i2c = false;
+    /* Try the STM32 hardware I2C peripheral first. It is less sensitive to
+     * software-loop timing than the legacy bit-banged fallback below. */
+    bus_init(8U, 9U);
+    bus_recover();
+    hardware_i2c_init();
+    for (uint8_t address = 0x40U; address < 0x80U; ++address) {
+        if (configure_hardware_address(address)) return true;
+    }
+
+    hardware_i2c_deinit();
+
     for (unsigned orientation = 0U; orientation < 2U; ++orientation) {
         const uint8_t scl = orientation == 0U ? 8U : 9U;
         const uint8_t sda = orientation == 0U ? 9U : 8U;
@@ -227,6 +400,17 @@ uint8_t pca9685_address(void)
 
 bool pca9685_set_pulse_us(uint8_t channel, uint16_t pulse_us)
 {
+    if (hardware_i2c) {
+        if (channel >= 16U) return false;
+        uint16_t counts = 0x1000U;
+        if (pulse_us) {
+            uint32_t value = ((uint32_t)pulse_us * 4096U + 10000U) / 20000U;
+            counts = value > 0x0FFFU ? 0x0FFFU : (uint16_t)value;
+        }
+        const uint8_t data[] = {0U, 0U, (uint8_t)counts, (uint8_t)(counts >> 8U)};
+        return hardware_write_regs(pca_addr,
+            (uint8_t)(REG_LED0_ON_L + channel * 4U), data, sizeof(data));
+    }
     if (pulse_us == 0U) return write_channel(channel, 0x1000U);
     uint32_t counts = ((uint32_t)pulse_us * 4096U + 10000U) / 20000U;
     if (counts > 0x0FFFU) counts = 0x0FFFU;
