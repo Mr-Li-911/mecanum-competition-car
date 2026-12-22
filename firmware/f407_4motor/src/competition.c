@@ -15,6 +15,8 @@ enum { SCAN_TIMEOUT_MS = 30000U };
 
 bool competition_action(const task_code_t *plan, unsigned index, action_t *out)
 {
+    /* 把“第几个动作”翻译成舵机流程：batch 是两批任务，pos 是三个槽位，
+     * op 依次是取原料、放到加工、加工后取回、放到仓储。 */
     if (index>=ACTION_COUNT || !plan || !out) return false;
     unsigned batch=index/12, pos=index%3;
     operation_t op=(operation_t)((index/3)%4);
@@ -33,6 +35,7 @@ bool competition_action(const task_code_t *plan, unsigned index, action_t *out)
 
 bool competition_scan_pending(void)
 {
+    /* 扫码窗口只有 30 秒；窗口过期后不会继续吃 ADL615H 的旧字符串。 */
     if (!waiting) return false;
     uint32_t now=millis();
     if (now-started>=SCAN_TIMEOUT_MS) {
@@ -64,6 +67,7 @@ void competition_cancel(void)
 
 bool competition_get_task(task_code_t *out)
 {
+    /* 只有完整合法的扫码结果才会修改 task；普通查询不会清掉已有结果。 */
     if (!code[0] || !out) return false;
     *out=task;
     return true;
@@ -87,6 +91,7 @@ void competition_receive(const char *line)
 
 void competition_report(void)
 {
+    /* 控制台查看二维码任务。日志会按两批、每批三色打印颜色/加工槽/仓储槽。 */
     if (!code[0]) {
         log_printf("[QR] %s\r\n",competition_scan_pending()?"WAIT":"NO_CODE");
         return;

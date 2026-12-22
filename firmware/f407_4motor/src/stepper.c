@@ -161,6 +161,8 @@ static void failed_reply(void)
 
 static void save_height(void)
 {
+    /* 标定高度的核心：把“驱动器当前位置”和“它相对 274.84 mm 的修正量”
+     * 一起写进 Flash。以后恢复高度时使用 position + offset。 */
     int64_t offset = camera_position - position;
     if (position < INT32_MIN || position > INT32_MAX ||
         offset < INT32_MIN || offset > INT32_MAX) {
@@ -185,6 +187,8 @@ static void save_height(void)
  * the self-locking screw has not been moved while power was off. */
 static bool prepare_segment(void)
 {
+    /* 丝杆运动前的准备流程。对于相机高度，不再直接猜绝对行程，
+     * 而是从 Flash 读取上次保存的坐标检查点。 */
     lift_checkpoint_t last;
     if (!tracking_height) {
         if (!config_lift_read(&last)) {
@@ -562,12 +566,14 @@ static bool begin_move(int32_t requested, uint16_t rpm, bool camera)
 
 bool stepper_prepare_camera(void)
 {
+    /* 保守入口：只有当前位置和保存点足够接近时才直接恢复。 */
     camera_from_saved = false;
     return begin_move(0, STEPPER_DEFAULT_RPM, true);
 }
 
 bool stepper_prepare_camera_from_saved(void)
 {
+    /* 允许从当前已知位置回到 Flash 保存高度；完整比赛和训练都使用这个入口。 */
     /* 与普通相机高度恢复的区别：允许当前位置与上次标定点不同，
      * 但目标仍必须来自带 CRC 的 Flash 检查点。 */
     camera_from_saved = true;
@@ -595,6 +601,7 @@ void stepper_stop(void)
 
 void stepper_reset(void)
 {
+    /* 清除锁存故障，并重新走 STOP/DISABLE/CHECK_OFF 流程；不会改变物理高度。 */
     if (stepper_busy()) return;
     camera_move = camera_ready = tracking_height = segment_done = false;
     camera_from_saved = false;
