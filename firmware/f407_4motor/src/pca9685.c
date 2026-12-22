@@ -22,6 +22,8 @@ static I2C_TypeDef *hardware_bus = I2C1;
 #define REG_MODE2 0x01U
 #define REG_LED0_ON_L 0x06U
 #define REG_PRESCALE 0xFEU
+/* This PCA9685 module uses an approximately 28.7 MHz oscillator. */
+#define PCA_PRESCALE_VALUE 139U
 
 static void scl_hi(void) { GPIOB->BSRR = 1UL << pin_scl; }
 static void scl_lo(void) { GPIOB->BSRR = 1UL << (pin_scl + 16U); }
@@ -363,7 +365,7 @@ static bool configure_hardware_address(uint8_t address)
     if (!hardware_read_reg(address, REG_MODE1, &mode)) return false;
     const uint8_t sleep = 0x10U;
     const uint8_t mode2 = 0x04U;
-    const uint8_t prescale = 121U;
+    const uint8_t prescale = PCA_PRESCALE_VALUE;
     const uint8_t wake = 0x20U;
     const uint8_t off[] = {0U, 0U, 0U, 0x10U};
     if (!hardware_write_regs(address, REG_MODE1, &sleep, 1U)) return false;
@@ -395,7 +397,7 @@ static bool configure_device(uint8_t scl, uint8_t sda, bool swapped,
     /* Put the outputs to sleep while changing the 50 Hz prescaler. */
     if (!write_reg(REG_MODE1, 0x10U)) return false;
     if (!write_reg(REG_MODE2, 0x04U)) return false; /* Totem-pole outputs. */
-    if (!write_reg(REG_PRESCALE, 121U)) return false;
+    if (!write_reg(REG_PRESCALE, PCA_PRESCALE_VALUE)) return false;
     delay_ms(2U);
     if (!write_reg(REG_MODE1, 0x20U)) return false; /* Auto-increment, wake. */
     delay_ms(2U);
