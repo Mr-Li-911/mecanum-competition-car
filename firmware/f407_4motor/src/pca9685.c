@@ -1,4 +1,4 @@
-/* PCA9685 driver over hardware or bit-banged I2C1 on PB8/PB9.
+/* PCA9685 driver over I2C1 PB8/PB9, I2C3 PA8/PC9, or a bit-banged fallback.
  *
  * The project already bit-bangs the IMU on a separate GPIO pair. Keeping this
  * bus independent avoids sharing a bus lock between 100 Hz IMU sampling and
@@ -14,7 +14,9 @@ static uint8_t pin_scl = 8U;
 static uint8_t pin_sda = 9U;
 static bool swapped_pins;
 static bool hardware_i2c;
+static bool alternate_pins;
 static unsigned bus_delay_loops = 600U;
+static I2C_TypeDef *hardware_bus = I2C1;
 
 #define REG_MODE1 0x00U
 #define REG_MODE2 0x01U
@@ -196,40 +198,40 @@ static void pca_general_call_reset(void)
 static bool wait_sr1(uint32_t mask, uint32_t timeout)
 {
     while (timeout--) {
-        if (I2C1->SR1 & mask) return true;
+        if (hardware_bus->SR1 & mask) return true;
     }
     return false;
 }
 
 static void hardware_stop(void)
 {
-    I2C1->CR1 |= I2C_CR1_STOP;
+    hardware_bus->CR1 |= I2C_CR1_STOP;
     uint32_t timeout = 20000U;
-    while (timeout-- && (I2C1->SR2 & I2C_SR2_BUSY)) {
+    while (timeout-- && (hardware_bus->SR2 & I2C_SR2_BUSY)) {
     }
 }
 
 static bool hardware_start(void)
 {
     uint32_t timeout = 20000U;
-    I2C1->CR1 |= I2C_CR1_START;
+    hardware_bus->CR1 |= I2C_CR1_START;
     if (!wait_sr1(I2C_SR1_SB, timeout)) return false;
     return true;
 }
 
 static bool hardware_address(uint8_t address, bool read)
 {
-    I2C1->DR = (uint8_t)((address << 1U) | (read ? 1U : 0U));
+    hardware_bus->DR = (uint8_t)((address << 1U) | (read ? 1U : 0U));
     uint32_t timeout = 20000U;
     while (timeout--) {
-        const uint32_t status = I2C1->SR1;
+        const uint32_t status = hardware_bus->SR1;
         if (status & I2C_SR1_AF) {
-            I2C1->SR1 &= ~I2C_SR1_AF;
+            hardware_bus->SR1 &= ~I2C_SR1_AF;
             hardware_stop();
             return false;
         }
         if (status & I2C_SR1_ADDR) {
-            (void)I2C1->SR2;
+            (void)hardware_bus->SR2;
             return true;
         }
     }
@@ -242,10 +244,10 @@ static bool hardware_write_regs(uint8_t address, uint8_t reg,
 {
     if (!hardware_start() || !hardware_address(address, false)) return false;
     if (!wait_sr1(I2C_SR1_TXE, 20000U)) { hardware_stop(); return false; }
-    I2C1->DR = reg;
+    hardware_bus->DR = reg;
     for (unsigned i = 0U; i < count; ++i) {
         if (!wait_sr1(I2C_SR1_TXE, 20000U)) { hardware_stop(); return false; }
-        I2C1->DR = data[i];
+        hardware_bus->DR = data[i];
     }
     if (!wait_sr1(I2C_SR1_BTF, 20000U)) { hardware_stop(); return false; }
     hardware_stop();
@@ -257,43 +259,57 @@ static bool hardware_read_reg(uint8_t address, uint8_t reg, uint8_t *value)
     if (!value) return false;
     if (!hardware_start() || !hardware_address(address, false)) return false;
     if (!wait_sr1(I2C_SR1_TXE, 20000U)) { hardware_stop(); return false; }
-    I2C1->DR = reg;
+    hardware_bus->DR = reg;
     if (!wait_sr1(I2C_SR1_BTF, 20000U)) { hardware_stop(); return false; }
 
     /* A one-byte receive is a special STM32 sequence: disable ACK before
      * clearing ADDR, then program STOP and read the received byte. Clearing
      * ADDR first would let the peripheral acknowledge and clock another byte. */
     if (!hardware_start()) return false;
-    I2C1->DR = (uint8_t)((address << 1U) | 1U);
+    hardware_bus->DR = (uint8_t)((address << 1U) | 1U);
     uint32_t timeout = 20000U;
     while (timeout--) {
-        const uint32_t status = I2C1->SR1;
+        const uint32_t status = hardware_bus->SR1;
         if (status & I2C_SR1_AF) {
-            I2C1->SR1 &= ~I2C_SR1_AF;
+            hardware_bus->SR1 &= ~I2C_SR1_AF;
             hardware_stop();
             return false;
         }
         if (status & I2C_SR1_ADDR) break;
     }
-    if (!(I2C1->SR1 & I2C_SR1_ADDR)) { hardware_stop(); return false; }
-    I2C1->CR1 &= ~I2C_CR1_ACK;
-    (void)I2C1->SR1;
-    (void)I2C1->SR2;
-    I2C1->CR1 |= I2C_CR1_STOP;
+    if (!(hardware_bus->SR1 & I2C_SR1_ADDR)) { hardware_stop(); return false; }
+    hardware_bus->CR1 &= ~I2C_CR1_ACK;
+    (void)hardware_bus->SR1;
+    (void)hardware_bus->SR2;
+    hardware_bus->CR1 |= I2C_CR1_STOP;
     if (!wait_sr1(I2C_SR1_RXNE, 20000U)) {
         uint32_t idle_timeout = 20000U;
-        while (idle_timeout-- && (I2C1->SR2 & I2C_SR2_BUSY)) {
+        while (idle_timeout-- && (hardware_bus->SR2 & I2C_SR2_BUSY)) {
         }
         return false;
     }
-    *value = (uint8_t)I2C1->DR;
+    *value = (uint8_t)hardware_bus->DR;
     uint32_t idle_timeout = 20000U;
-    while (idle_timeout-- && (I2C1->SR2 & I2C_SR2_BUSY)) {
+    while (idle_timeout-- && (hardware_bus->SR2 & I2C_SR2_BUSY)) {
     }
     return true;
 }
 
-static void hardware_i2c_init(void)
+static void hardware_i2c_clock_init(I2C_TypeDef *bus)
+{
+    hardware_bus = bus;
+    bus->CR1 &= ~I2C_CR1_PE;
+    bus->CR1 |= I2C_CR1_SWRST;
+    bus->CR1 &= ~I2C_CR1_SWRST;
+    uint32_t pclk_mhz = clock_apb1_hz() / 1000000U;
+    bus->CR2 = pclk_mhz;
+    bus->CCR = clock_apb1_hz() / 200000U; /* 100 kHz standard mode. */
+    bus->TRISE = pclk_mhz + 1U;
+    bus->CR1 = I2C_CR1_PE | I2C_CR1_ACK;
+    delay_ms(1U);
+}
+
+static void hardware_i2c_init_primary(void)
 {
     RCC->AHB1ENR |= RCC_AHB1ENR_GPIOBEN;
     RCC->APB1ENR |= RCC_APB1ENR_I2C1EN;
@@ -306,25 +322,38 @@ static void hardware_i2c_init(void)
     GPIOB->MODER = (GPIOB->MODER & ~((3UL << 16U) | (3UL << 18U))) |
                    (2UL << 16U) | (2UL << 18U);
     GPIOB->AFR[1] = (GPIOB->AFR[1] & ~0x000000FFUL) | 0x00000044UL;
+    alternate_pins = false;
+    hardware_i2c_clock_init(I2C1);
+}
 
-    I2C1->CR1 &= ~I2C_CR1_PE;
-    I2C1->CR1 |= I2C_CR1_SWRST;
-    I2C1->CR1 &= ~I2C_CR1_SWRST;
-    uint32_t pclk_mhz = clock_apb1_hz() / 1000000U;
-    I2C1->CR2 = pclk_mhz;
-    I2C1->CCR = clock_apb1_hz() / 200000U; /* 100 kHz standard mode. */
-    I2C1->TRISE = pclk_mhz + 1U;
-    I2C1->CR1 = I2C_CR1_PE | I2C_CR1_ACK;
-    delay_ms(1U);
+static void hardware_i2c_init_alternate(void)
+{
+    /* I2C3 alternate mapping: PA8=SCL and PC9=SDA, both AF4. */
+    RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN | RCC_AHB1ENR_GPIOCEN;
+    RCC->APB1ENR |= RCC_APB1ENR_I2C3EN;
+    (void)RCC->AHB1ENR;
+    (void)RCC->APB1ENR;
+
+    GPIOA->OTYPER |= 1UL << 8U;
+    GPIOA->PUPDR = (GPIOA->PUPDR & ~(3UL << 16U)) | (1UL << 16U);
+    GPIOA->MODER = (GPIOA->MODER & ~(3UL << 16U)) | (2UL << 16U);
+    GPIOA->AFR[1] = (GPIOA->AFR[1] & ~0x0000000FUL) | 0x00000004UL;
+
+    GPIOC->OTYPER |= 1UL << 9U;
+    GPIOC->PUPDR = (GPIOC->PUPDR & ~(3UL << 18U)) | (1UL << 18U);
+    GPIOC->MODER = (GPIOC->MODER & ~(3UL << 18U)) | (2UL << 18U);
+    GPIOC->AFR[1] = (GPIOC->AFR[1] & ~(0xFUL << 4U)) | (4UL << 4U);
+    alternate_pins = true;
+    hardware_i2c_clock_init(I2C3);
 }
 
 static void hardware_i2c_deinit(void)
 {
-    /* Switch back through PE=0 so a failed scan cannot leave I2C1 owning the
-     * pins while the bit-banged fallback tries to recover the bus. */
-    I2C1->CR1 &= ~I2C_CR1_PE;
-    I2C1->CR1 |= I2C_CR1_SWRST;
-    I2C1->CR1 &= ~I2C_CR1_SWRST;
+    /* Switch back through PE=0 so a failed scan cannot leave the hardware
+     * peripheral owning the pins while the bit-banged fallback recovers. */
+    hardware_bus->CR1 &= ~I2C_CR1_PE;
+    hardware_bus->CR1 |= I2C_CR1_SWRST;
+    hardware_bus->CR1 &= ~I2C_CR1_SWRST;
 }
 
 static bool configure_hardware_address(uint8_t address)
@@ -374,6 +403,7 @@ static bool configure_device(uint8_t scl, uint8_t sda, bool swapped,
     for (uint8_t channel = 0U; channel < 16U; ++channel) {
         if (!write_channel(channel, 0x1000U)) return false;
     }
+    alternate_pins = false;
     swapped_pins = swapped;
     return true;
 }
@@ -381,18 +411,27 @@ static bool configure_device(uint8_t scl, uint8_t sda, bool swapped,
 bool pca9685_init(void)
 {
     swapped_pins = false;
+    alternate_pins = false;
     hardware_i2c = false;
     pca_general_call_reset();
     /* Try the STM32 hardware I2C peripheral first. It is less sensitive to
      * software-loop timing than the legacy bit-banged fallback below. */
     bus_init(8U, 9U);
     bus_recover();
-    hardware_i2c_init();
+    hardware_i2c_init_primary();
     for (uint8_t address = 0x40U; address < 0x80U; ++address) {
         if (configure_hardware_address(address)) return true;
     }
 
     hardware_i2c_deinit();
+
+    hardware_i2c_init_alternate();
+    for (uint8_t address = 0x40U; address < 0x80U; ++address) {
+        if (configure_hardware_address(address)) return true;
+    }
+
+    hardware_i2c_deinit();
+    alternate_pins = false;
 
     for (unsigned speed = 0U; speed < 2U; ++speed) {
         bus_delay_loops = speed == 0U ? 600U : 3000U;
@@ -410,6 +449,11 @@ bool pca9685_init(void)
 bool pca9685_uses_swapped_pins(void)
 {
     return swapped_pins;
+}
+
+bool pca9685_uses_alternate_pins(void)
+{
+    return alternate_pins;
 }
 
 uint8_t pca9685_address(void)

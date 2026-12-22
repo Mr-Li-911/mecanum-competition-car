@@ -68,8 +68,9 @@ void servo_pwm_init(void)
     if (pca_online) {
         log_printf("[SERVO] PCA9685 online at I2C 0x%02X (%s), channels 0-2\r\n",
                    (unsigned)pca9685_address(),
-                   pca9685_uses_swapped_pins() ? "SCL=PB9 SDA=PB8"
-                                               : "SCL=PB8 SDA=PB9");
+                   pca9685_uses_alternate_pins() ? "SCL=PA8 SDA=PC9"
+                   : pca9685_uses_swapped_pins() ? "SCL=PB9 SDA=PB8"
+                                                 : "SCL=PB8 SDA=PB9");
         return;
     }
     log_printf("[SERVO] PCA9685 not found, using direct PWM\r\n");
