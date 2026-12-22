@@ -9,6 +9,9 @@
 #include <string.h>
 #include <stdlib.h>
 
+/* Allow slow screw moves and delayed X42S completion replies up to 60 s. */
+#define MOVE_COMPLETION_TIMEOUT_MS 60000U
+
 typedef enum {
     ST_IDLE, ST_CONFIG, ST_LIMIT, ST_VERIFY_LIMIT, ST_STATUS, ST_CURRENT, ST_POSITION, ST_ENABLE,
     ST_MOVE, ST_MONITOR, ST_STOP, ST_DISABLE, ST_CHECK_OFF, ST_LATCHED,
@@ -231,7 +234,7 @@ static bool prepare_segment(void)
          * as one command; only the physical stroke bound above limits it. */
         pulses = (int32_t)((delta * PULSES_MM + (delta > 0 ? 32768 : -32768)) / COUNTS_MM);
         speed = STEPPER_DEFAULT_RPM;
-        timeout_ms = 2000U + (uint32_t)((uint64_t)labs(pulses)*90000U/(PULSES_MM*speed));
+        timeout_ms = MOVE_COMPLETION_TIMEOUT_MS;
         log_printf("[STEP] camera trim pulses=%ld\r\n", (long)pulses);
     }
     if (!tracking_height && !config_lift_write(NULL)) {
@@ -451,7 +454,7 @@ static void reply(const uint8_t *p)
         }
         pulses=(int32_t)rem64;
         if (speed>RESUME_MAX_RPM) speed=RESUME_MAX_RPM;
-        timeout_ms=2000U+(uint32_t)((uint64_t)labs(pulses)*90000U/(3200U*speed));
+        timeout_ms=MOVE_COMPLETION_TIMEOUT_MS;
         auto_resume_count++;
         fault=NULL;
         running=false;
@@ -559,7 +562,7 @@ static bool begin_move(int32_t requested, uint16_t rpm, bool camera)
     auto_resume_count = 0U;
     auto_resume_eligible = false;
     recover_attempts = 0U;
-    timeout_ms = 2000U + (uint32_t)((uint64_t)labs(pulses)*90000U/(3200U*speed));
+    timeout_ms = MOVE_COMPLETION_TIMEOUT_MS;
     schedule(ST_CONFIG, 0);
     return true;
 }
