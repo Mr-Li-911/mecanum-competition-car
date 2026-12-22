@@ -3,7 +3,11 @@
  */
 #include "board_config.h"
 #include "clock.h"
+#include "log.h"
+#include "pca9685.h"
 #include "servo_pwm.h"
+
+static bool pca_online;
 
 static void gpio_af(GPIO_TypeDef *port, uint32_t pin, uint32_t af)
 {
@@ -22,6 +26,11 @@ static void gpio_af(GPIO_TypeDef *port, uint32_t pin, uint32_t af)
 
 void servo_pwm_write(uint8_t idx, uint16_t pulse_us)
 {
+    if (pca_online) {
+        /* 外部 PCA9685 在线时，舵机编号直接映射到 CH0/CH1/CH2。 */
+        (void)pca9685_set_pulse_us(idx, pulse_us);
+        return;
+    }
     switch (idx) {
     case SERVO_GIMBAL:  TIM9->CCR1 = pulse_us; break;
     case SERVO_STAGE:   TIM11->CCR1 = pulse_us; break;
@@ -53,6 +62,17 @@ static void timer_base_init_apb1(TIM_TypeDef *tim)
 
 void servo_pwm_init(void)
 {
+    /* 先探测外部 PCA9685。插好且地址为 0x40 时全部舵机走 I2C；
+     * 探测失败才回退到原来的 STM32 定时器直连方案。 */
+    pca_online = pca9685_init();
+    if (pca_online) {
+        log_printf("[SERVO] PCA9685 online at I2C 0x40 (%s), channels 0-2\r\n",
+                   pca9685_uses_swapped_pins() ? "SCL=PB9 SDA=PB8"
+                                               : "SCL=PB8 SDA=PB9");
+        return;
+    }
+    log_printf("[SERVO] PCA9685 not found, using direct PWM\r\n");
+
     /* 三路均为 50 Hz、20 ms 周期的普通舵机 PWM。
      * 云台/载物台属于 APB2 定时器，夹爪 TIM12 属于 APB1。 */
     RCC->AHB1ENR |= RCC_AHB1ENR_GPIOBEN | RCC_AHB1ENR_GPIOEEN;
@@ -85,4 +105,9 @@ void servo_pwm_init(void)
     TIM12->CCR1 = 0U;
     TIM12->EGR = TIM_EGR_UG;
     TIM12->CR1 = TIM_CR1_ARPE | TIM_CR1_CEN;
+}
+
+bool servo_pwm_uses_pca9685(void)
+{
+    return pca_online;
 }

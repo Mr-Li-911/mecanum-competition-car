@@ -6,8 +6,9 @@
  *   2 = stage servo     PB9 / TIM11_CH1
  *   3 = gripper servo   PB14 / TIM12_CH1
  *
- * All outputs use a 50 Hz PWM frame with a 1 us timer tick.  These pins are
- * not used by the existing motor, encoder, USART or BLE wiring.
+ * At boot the firmware probes a PCA9685 at I2C1 PB8/PB9 and uses CH0-CH2 when
+ * it answers at 0x40. If no board is detected, the direct PWM pins remain
+ * available as a fallback. Both paths use a 50 Hz PWM frame.
  */
 #ifndef SERVO_H
 #define SERVO_H
