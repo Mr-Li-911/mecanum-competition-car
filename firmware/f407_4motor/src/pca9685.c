@@ -414,8 +414,18 @@ bool pca9685_init(void)
     alternate_pins = false;
     hardware_i2c = false;
     pca_general_call_reset();
-    /* Try the STM32 hardware I2C peripheral first. It is less sensitive to
-     * software-loop timing than the legacy bit-banged fallback below. */
+    /* Prefer the I2C3 mapping PA8=SCL / PC9=SDA first: the servo header is
+     * wired there and PB8/PB9 may already belong to encoder or PWM outputs.
+     * Hardware I2C is less sensitive to software-loop timing than the legacy
+     * bit-banged fallback below. */
+    hardware_i2c_init_alternate();
+    for (uint8_t address = 0x40U; address < 0x80U; ++address) {
+        if (configure_hardware_address(address)) return true;
+    }
+
+    hardware_i2c_deinit();
+    alternate_pins = false;
+
     bus_init(8U, 9U);
     bus_recover();
     hardware_i2c_init_primary();
@@ -424,14 +434,6 @@ bool pca9685_init(void)
     }
 
     hardware_i2c_deinit();
-
-    hardware_i2c_init_alternate();
-    for (uint8_t address = 0x40U; address < 0x80U; ++address) {
-        if (configure_hardware_address(address)) return true;
-    }
-
-    hardware_i2c_deinit();
-    alternate_pins = false;
 
     for (unsigned speed = 0U; speed < 2U; ++speed) {
         bus_delay_loops = speed == 0U ? 600U : 3000U;

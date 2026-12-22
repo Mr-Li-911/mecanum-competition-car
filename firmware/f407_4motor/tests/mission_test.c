@@ -646,7 +646,7 @@ static void test_button_presses_gimbal_180_first(void)
     assert(fake_gimbal_angle == START_GIMBAL_DEG);
     assert(fake_stepper_move == 0);
     assert(camera_light_on);
-    assert(fake_stage_angle == -1);
+    assert(fake_stage_angle == START_STAGE_DEG);
     assert(fake_gripper_angle == -1);
 
     poll_start(phase_at + START_GIMBAL_SETTLE_MS - 1U, true);
@@ -654,7 +654,7 @@ static void test_button_presses_gimbal_180_first(void)
     poll_start(phase_at + START_GIMBAL_SETTLE_MS, true);
     assert(phase == PHASE_START_STEPPER);
     assert(camera_light_on);
-    assert(fake_stage_angle == -1);
+    assert(fake_stage_angle == START_STAGE_DEG);
     assert(fake_gripper_angle == -1);
 
     poll_start(phase_at + 1U, true);

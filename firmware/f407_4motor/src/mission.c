@@ -76,6 +76,7 @@ enum {
     BOOT_SERVO_SETTLE_MS = 500,
     START_GIMBAL_SETTLE_MS = 500,
     START_GIMBAL_DEG = 180,
+    START_STAGE_DEG = 0,
     BOOT_STAGE_DEG = 0,
     BOOT_GRIPPER_DEG = 110,
     STEPPER_TIMEOUT_MS = 60000,
@@ -1814,18 +1815,20 @@ static void restart_initial_pose(uint32_t now)
 
 static void start_button_cycle(uint32_t now)
 {
-    /* 第一次按下 PE2：记录启动请求，云台立即到 180°并点亮补光。 */
-    /* PE2 启动入口：清掉旧任务状态，云台立即到 180°、开补光，
-     * 随后由 poll_start 完成丝杆高度复位和启停区识别。 */
+    /* 第一次按下 PE2：记录启动请求，云台立即到 180°、载物台到 0°并点亮补光。 */
+    /* PE2 启动入口：清掉旧任务状态，云台立即到 180°，同时把载物台重发到 0°，
+     * 避免舵机电源晚于上电初始化接通时载物台仍停在旧位置；随后由 poll_start
+     * 完成丝杆高度复位和启停区识别。 */
     start_requested = true;
     button_released_at = 0;
     qr_reset_count = 0;
     boot_stepper_attempts = 0;
     competition_cancel();
     servo_set_angle(SERVO_GIMBAL, START_GIMBAL_DEG);
+    servo_set_angle(SERVO_STAGE, START_STAGE_DEG);
     camera_light_on = true;
     set_phase(PHASE_START_GIMBAL_WAIT, now);
-    log_printf("[MISSION] start pressed, gimbal=180\r\n");
+    log_printf("[MISSION] start pressed, gimbal=180 stage=0\r\n");
 }
 
 static void poll_boot(uint32_t now)
