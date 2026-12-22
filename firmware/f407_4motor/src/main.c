@@ -109,7 +109,9 @@ int main(void)
     speed_ctrl_set_gains(config->wheel_kp100, config->wheel_ki100);
     motion_init();
     bool imu_online = imu_init();
-    /* IMU 偶尔在第一次初始化时不应答，再重试两次；仍失败时只禁用姿态功能。 */
+    /* IMU 有时上电第一次不应答，所以隔 100 ms 再试两次。
+     * 如果三次都失败，主控和其他外设仍会启动，但航向、静止判断等依赖 IMU
+     * 的功能会不可用，正式任务的安全检查不会放行，车辆不会带着未知姿态跑路线。 */
     for (unsigned retry = 0; !imu_online && retry < 2U; ++retry) {
         delay_ms(100U);
         imu_online = imu_init();
